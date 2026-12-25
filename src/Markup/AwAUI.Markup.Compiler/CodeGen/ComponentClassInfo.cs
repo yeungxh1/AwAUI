@@ -6,11 +6,12 @@ namespace AwAUI.Markup.Compiler.CodeGen;
 /// <summary>组件的一个 Prop 声明（用于生成 Props 胶水）。值相等。</summary>
 public sealed class ComponentPropDeclaration : IEquatable<ComponentPropDeclaration>
 {
-    public ComponentPropDeclaration(string name, string typeName, bool isInitOnly = false)
+    public ComponentPropDeclaration(string name, string typeName, bool isInitOnly = false, bool ignoreInEquality = false)
     {
         Name = name ?? throw new ArgumentNullException(nameof(name));
         TypeName = typeName ?? throw new ArgumentNullException(nameof(typeName));
         IsInitOnly = isInitOnly;
+        IgnoreInEquality = ignoreInEquality;
     }
 
     /// <summary>属性名（不含 <c>@</c> 转义）。</summary>
@@ -22,12 +23,17 @@ public sealed class ComponentPropDeclaration : IEquatable<ComponentPropDeclarati
     /// <summary>只有 <c>init</c> 访问器：实例上无法更新，变化时组件重新挂载。</summary>
     public bool IsInitOnly { get; }
 
+    /// <summary>带有 <c>[PropIgnore]</c>：在 <c>PropsEqual</c>（以及 <c>CanAdoptProps</c>）中跳过比较。</summary>
+    public bool IgnoreInEquality { get; }
+
     public bool Equals(ComponentPropDeclaration? other) =>
-        other is not null && Name == other.Name && TypeName == other.TypeName && IsInitOnly == other.IsInitOnly;
+        other is not null && Name == other.Name && TypeName == other.TypeName
+        && IsInitOnly == other.IsInitOnly && IgnoreInEquality == other.IgnoreInEquality;
 
     public override bool Equals(object? obj) => Equals(obj as ComponentPropDeclaration);
 
-    public override int GetHashCode() => (Name.GetHashCode() * 31 + TypeName.GetHashCode()) * 31 + (IsInitOnly ? 1 : 0);
+    public override int GetHashCode() =>
+        ((Name.GetHashCode() * 31 + TypeName.GetHashCode()) * 31 + (IsInitOnly ? 1 : 0)) * 31 + (IgnoreInEquality ? 1 : 0);
 
     public override string ToString() => TypeName + " " + Name + (IsInitOnly ? " { init; }" : "");
 }
@@ -45,7 +51,8 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
         bool declaresAdoptProps = false,
         bool declaresCanAdoptProps = false,
         IReadOnlyList<string>? stateBindTargets = null,
-        IReadOnlyList<string>? reactiveMembers = null)
+        IReadOnlyList<string>? reactiveMembers = null,
+        bool alwaysRebuild = false)
     {
         Props = props ?? throw new ArgumentNullException(nameof(props));
         BaseHasGlue = baseHasGlue;
@@ -54,7 +61,11 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
         DeclaresCanAdoptProps = declaresCanAdoptProps;
         StateBindTargets = stateBindTargets ?? Array.Empty<string>();
         ReactiveMembers = reactiveMembers ?? Array.Empty<string>();
+        AlwaysRebuild = alwaysRebuild;
     }
+
+    /// <summary>类（或其基类）带有 <c>[AlwaysRebuild]</c> 特性。</summary>
+    public bool AlwaysRebuild { get; }
 
     /// <summary>
     /// 类型为 <c>State&lt;T&gt;</c> / <c>Computed&lt;T&gt;</c> 的实例成员（简单名）：只通过 <c>成员.Value</c> 读取它们的
@@ -85,7 +96,8 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
     {
         if (other is null) return false;
         if (BaseHasGlue != other.BaseHasGlue || DeclaresPropsEqual != other.DeclaresPropsEqual
-            || DeclaresAdoptProps != other.DeclaresAdoptProps || DeclaresCanAdoptProps != other.DeclaresCanAdoptProps) return false;
+            || DeclaresAdoptProps != other.DeclaresAdoptProps || DeclaresCanAdoptProps != other.DeclaresCanAdoptProps
+            || AlwaysRebuild != other.AlwaysRebuild) return false;
         if (Props.Count != other.Props.Count || StateBindTargets.Count != other.StateBindTargets.Count
             || ReactiveMembers.Count != other.ReactiveMembers.Count) return false;
         for (int i = 0; i < Props.Count; i++)

@@ -254,12 +254,16 @@ public sealed class AwAppBuilder : AppBuilder<AwAppBuilder>, IApplicationRunner
         {
             Args = args ?? Array.Empty<string>(),
             ShutdownMode = _shutdownMode,
+            UseSynchronizationContext = IsSynchronizationContextEnabled,
             IndependentPlatformFactory = _independentPlatformFactory ?? (!_explicitPlatform && platform.SupportsMultipleUiThreads ? DesktopPlatform.Create : null),
             IndependentRendererFactory = mode => CreateIndependentRenderer(renderer, mode, CacheOptions),
         };
         lifetime.HostConfigured = ConfigurePrimaryHost;
         lifetime.IndependentHostConfigured = ConfigureIndependentHost;
 
+        IDisposable? syncContextScope = IsSynchronizationContextEnabled
+            ? AwAUI.Threading.AwAUISynchronizationContext.Install(platform.Dispatcher)
+            : null;
         try
         {
             Application.SetCurrent(application);
@@ -275,6 +279,7 @@ public sealed class AwAppBuilder : AppBuilder<AwAppBuilder>, IApplicationRunner
         }
         finally
         {
+            syncContextScope?.Dispose();
             singleInstance?.Dispose();
             Application.ClearCurrent(application);
             Dispose();

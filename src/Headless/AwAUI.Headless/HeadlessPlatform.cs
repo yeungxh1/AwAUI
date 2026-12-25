@@ -54,6 +54,25 @@ public sealed class HeadlessPlatform : PlatformBackend
     /// <summary>新窗口报告的滚动条样式偏好（见 <see cref="HeadlessWindow.ScrollbarStyle"/>）。</summary>
     public ScrollbarStyle DefaultScrollbarStyle { get; set; } = ScrollbarStyle.Overlay;
 
+    /// <summary>新窗口是否报告支持精密滚轮插值（见 <see cref="HeadlessWindow.SimulatedInterpolatePreciseWheel"/>）。</summary>
+    public bool DefaultInterpolatePreciseWheel { get; set; }
+
+    /// <summary>创建采用经典（占位沟槽）滚动条预设的无头平台，模拟 Windows 桌面滚动条布局行为。</summary>
+    public static HeadlessPlatform CreateClassic(double defaultScale = 1.0) => new()
+    {
+        DefaultScale = defaultScale,
+        DefaultScrollbarStyle = ScrollbarStyle.Classic,
+        DefaultInterpolatePreciseWheel = true,
+    };
+
+    /// <summary>使用经典（占位沟槽）滚动条预设创建一个无头窗口，便于在无头测试中复现 Windows 经典滚动条布局。</summary>
+    public HeadlessWindow CreateClassicWindow(WindowOptions? options = null)
+    {
+        var window = (HeadlessWindow)CreateWindow(options ?? new WindowOptions());
+        window.UseClassicScrollbars();
+        return window;
+    }
+
     /// <summary>新窗口的键盘布局（<see cref="HeadlessWindow.TypeKey"/> 用它求逻辑键与文本）。</summary>
     public HeadlessKeyboardLayout DefaultKeyboardLayout { get; set; } = HeadlessKeyboardLayout.UnitedStates;
 
@@ -303,6 +322,7 @@ public sealed class HeadlessWindow : WindowImpl, IWindowChrome
         _surface = new HeadlessSurface(this);
         _textInput = new HeadlessTextInput(this);
         ScrollbarStyle = platform.DefaultScrollbarStyle;
+        SimulatedInterpolatePreciseWheel = platform.DefaultInterpolatePreciseWheel;
     }
 
     /// <summary>创建时请求的所有者窗口（design/04「所有者与模态」）；null 表示顶层窗口。</summary>
@@ -554,6 +574,18 @@ public sealed class HeadlessWindow : WindowImpl, IWindowChrome
     public ScrollbarStyle ScrollbarStyle { get; set; }
 
     public override ScrollbarStyle PreferredScrollbarStyle => ScrollbarStyle;
+
+    /// <summary>模拟平台是否对精密滚轮进行平滑插值（默认取 <see cref="HeadlessPlatform.DefaultInterpolatePreciseWheel"/>）。</summary>
+    public bool SimulatedInterpolatePreciseWheel { get; set; }
+
+    public override bool InterpolatePreciseWheel => SimulatedInterpolatePreciseWheel;
+
+    /// <summary>将窗口配置为经典（占位沟槽）滚动条预设（需在创建 <c>UIHost</c> 前调用），返回自身便于链式配置。</summary>
+    public HeadlessWindow UseClassicScrollbars()
+    {
+        ScrollbarStyle = ScrollbarStyle.Classic;
+        return this;
+    }
     public override double RenderScale => _scale;
     public string Title { get; private set; } = "";
     bool _isVisible;

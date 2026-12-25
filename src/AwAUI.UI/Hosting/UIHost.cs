@@ -701,15 +701,48 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
 
     bool _configuringBeforeFirstFrame;
 
-    /// <summary>挂载根节点（通常是根组件）并请求第一帧。</summary>
+    /// <summary>挂载根节点（通常是根组件）并请求第一帧。已挂载后再次调用会替换根节点并触发整帧重绘。</summary>
     public void Mount(Node root)
     {
+        if (root is null) throw new ArgumentNullException(nameof(root));
         if (_configuringBeforeFirstFrame)
         {
             Root.SetPendingRoot(root);
             return;
         }
+        if (_inRunFrame || Root.IsInFrame)
+        {
+            Root.SetPendingRoot(root);
+            Pipeline.InvalidateAll();
+            _needsPresent = true;
+            RequestFrame();
+            return;
+        }
         Mount(root, null);
+    }
+
+    /// <summary>卸载当前根节点，同步清空原生视图并请求整帧重绘。</summary>
+    public void Unmount()
+    {
+        if (_configuringBeforeFirstFrame)
+        {
+            Root.SetPendingRoot(null);
+            return;
+        }
+        if (_inRunFrame || Root.IsInFrame)
+        {
+            Root.SetPendingRoot(null);
+            Pipeline.InvalidateAll();
+            _needsPresent = true;
+            RequestFrame();
+            return;
+        }
+        Pipeline.InvalidateAll();
+        Root.Unmount();
+        _needsPresent = true;
+        SyncNativeViews();
+        ApplySizeToContent();
+        RequestFrame();
     }
 
     /// <summary>
@@ -718,6 +751,7 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
     /// </summary>
     internal void Mount(Node root, Action<UIHost>? beforeFirstFrame)
     {
+        bool replacing = Root.RootNode is not null;
         if (beforeFirstFrame is not null)
         {
             Root.SetPendingRoot(root);
@@ -731,6 +765,7 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
                 _configuringBeforeFirstFrame = false;
             }
         }
+        if (replacing) Pipeline.InvalidateAll();
         // 立即执行一帧（Build → Style → Layout → Paint）；光栅化留给下一次帧时钟回调
         long sw = Stopwatch.GetTimestamp();
         if (beforeFirstFrame is null) Root.Mount(root);
@@ -739,6 +774,7 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
         var t = Pipeline.LastTimings;
         LastFrame = new HostFrameStatistics(Root.FrameNumber, Math.Max(0, total - t.StyleMs - t.LayoutMs - t.PaintMs), t, 0, total, false);
         MountStatistics = LastFrame;
+        if (replacing) _needsPresent = true;
         if (AwAUI.Diagnostics.DiagnosticsFeature.IsEnabled && _dispatcher is not null)
             _agentSession ??= AgentSession.TryAttach(this);
         SyncNativeViews();

@@ -58,6 +58,18 @@ public abstract class ImageSource : IEquatable<ImageSource>
         new BytesImageSource(data ?? throw new ArgumentNullException(nameof(data)), key);
 
     /// <summary>
+    /// 从只读字节切片创建按内容哈希（SHA-256）去重的图片源：自动拷贝字节，相同内容共享解码缓存，
+    /// 内容变化自动失效旧缓存，避免复用固定字符串键导致的陈旧图片问题。
+    /// </summary>
+    public static ImageSource FromBytes(ReadOnlySpan<byte> data)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        System.Security.Cryptography.SHA256.HashData(data, hash);
+        var key = ContentHashKey.FromSha256(hash, data.Length);
+        return new BytesImageSource(data.ToArray(), key);
+    }
+
+    /// <summary>
     /// 从流读取编码数据：第一次加载时（可能在解码线程上）读完并释放流。不超过 <see cref="MaxRetainedStreamBytes"/> 的数据由来源保留，
     /// 因此同一个来源可以反复加载（元素卸载后重新挂载、多个 <see cref="UIRoot"/>）；更大的数据不保留，再次加载失败并报告 AW1010
     /// （此时请改用 <see cref="FromBytes"/> 或 <see cref="FromFile"/>）。<paramref name="key"/> 为 null 时以流对象为键。
@@ -120,18 +132,49 @@ public abstract class ImageSource : IEquatable<ImageSource>
         public override string ToString() => "svg document";
     }
 
+    readonly struct ContentHashKey : IEquatable<ContentHashKey>
+    {
+        readonly ulong _h0, _h1, _h2, _h3;
+        readonly int _length;
+
+        ContentHashKey(ulong h0, ulong h1, ulong h2, ulong h3, int length)
+        {
+            _h0 = h0;
+            _h1 = h1;
+            _h2 = h2;
+            _h3 = h3;
+            _length = length;
+        }
+
+        public static ContentHashKey FromSha256(ReadOnlySpan<byte> hash, int length) => new(
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash.Slice(0, 8)),
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash.Slice(8, 8)),
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash.Slice(16, 8)),
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash.Slice(24, 8)),
+            length);
+
+        public bool Equals(ContentHashKey other) =>
+            _length == other._length && _h0 == other._h0 && _h1 == other._h1 && _h2 == other._h2 && _h3 == other._h3;
+
+        public override bool Equals(object? obj) => obj is ContentHashKey other && Equals(other);
+
+        public override int GetHashCode() => HashCode.Combine(_h0, _h1, _h2, _h3, _length);
+
+        public override string ToString() => $"sha256:{_h0:x16}{_h1:x16}[{_length}]";
+    }
+
     sealed class BytesImageSource : ImageSource
     {
         readonly byte[] _data;
-        readonly string? _key;
+        readonly object? _key;
 
-        public BytesImageSource(byte[] data, string? key)
+        public BytesImageSource(byte[] data, object? key)
         {
             _data = data;
             _key = key;
         }
 
-        public override object Key => (object?)_key ?? _data;
+        public override object Key => _key ?? _data;
 
         public override bool PreferAsync => _data.Length >= ImageLoadContext.AsyncThresholdBytes;
 
@@ -141,7 +184,7 @@ public abstract class ImageSource : IEquatable<ImageSource>
             return ImageContent.Decode(_data, context);
         }
 
-        public override string ToString() => _key ?? ("bytes[" + _data.Length + "]");
+        public override string ToString() => _key?.ToString() ?? ("bytes[" + _data.Length + "]");
     }
 
     /// <summary>

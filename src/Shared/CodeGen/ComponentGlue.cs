@@ -24,11 +24,12 @@ namespace AwAUI.CodeGen
     /// <summary>一个 Prop：组件上声明的公共可写实例属性。</summary>
     internal sealed class GlueProp : IEquatable<GlueProp>
     {
-        public GlueProp(string name, string typeName, bool isInitOnly)
+        public GlueProp(string name, string typeName, bool isInitOnly, bool ignoreInEquality = false)
         {
             Name = name;
             TypeName = typeName;
             IsInitOnly = isInitOnly;
+            IgnoreInEquality = ignoreInEquality;
         }
 
         /// <summary>属性名（不含 <c>@</c> 转义）。</summary>
@@ -40,12 +41,17 @@ namespace AwAUI.CodeGen
         /// <summary>只有 <c>init</c> 访问器：实例上无法更新，变化时组件重新挂载。</summary>
         public bool IsInitOnly { get; }
 
+        /// <summary>带有 <c>[PropIgnore]</c>：在 <c>PropsEqual</c>（以及 <c>CanAdoptProps</c>）中跳过比较。</summary>
+        public bool IgnoreInEquality { get; }
+
         public bool Equals(GlueProp? other) =>
-            other is not null && Name == other.Name && TypeName == other.TypeName && IsInitOnly == other.IsInitOnly;
+            other is not null && Name == other.Name && TypeName == other.TypeName
+            && IsInitOnly == other.IsInitOnly && IgnoreInEquality == other.IgnoreInEquality;
 
         public override bool Equals(object? obj) => Equals(obj as GlueProp);
 
-        public override int GetHashCode() => (Name.GetHashCode() * 31 + TypeName.GetHashCode()) * 31 + (IsInitOnly ? 1 : 0);
+        public override int GetHashCode() =>
+            ((Name.GetHashCode() * 31 + TypeName.GetHashCode()) * 31 + (IsInitOnly ? 1 : 0)) * 31 + (IgnoreInEquality ? 1 : 0);
     }
 
     /// <summary>外层类型（嵌套组件需要逐层输出 partial 声明）。</summary>
@@ -81,7 +87,8 @@ namespace AwAUI.CodeGen
             string? typeParameters,
             IReadOnlyList<GlueProp> props,
             bool baseHasGlue,
-            GlueMembers members = GlueMembers.All)
+            GlueMembers members = GlueMembers.All,
+            bool alwaysRebuild = false)
         {
             Namespace = string.IsNullOrEmpty(@namespace) ? null : @namespace;
             ContainingTypes = containingTypes;
@@ -90,10 +97,14 @@ namespace AwAUI.CodeGen
             Props = props;
             BaseHasGlue = baseHasGlue;
             Members = members;
+            AlwaysRebuild = alwaysRebuild;
         }
 
         /// <summary>要输出的成员（排除手写的）。</summary>
         public GlueMembers Members { get; }
+
+        /// <summary>带有 <c>[AlwaysRebuild]</c>：<c>PropsEqual</c> 始终返回 <c>false</c>。</summary>
+        public bool AlwaysRebuild { get; }
 
         /// <summary>命名空间；全局命名空间为 null。</summary>
         public string? Namespace { get; }
@@ -119,7 +130,7 @@ namespace AwAUI.CodeGen
         {
             if (other is null) return false;
             if (Namespace != other.Namespace || ClassName != other.ClassName || TypeParameters != other.TypeParameters
-                || BaseHasGlue != other.BaseHasGlue || Members != other.Members) return false;
+                || BaseHasGlue != other.BaseHasGlue || Members != other.Members || AlwaysRebuild != other.AlwaysRebuild) return false;
             return SequenceEqual(ContainingTypes, other.ContainingTypes) && SequenceEqual(Props, other.Props);
         }
 
@@ -130,6 +141,7 @@ namespace AwAUI.CodeGen
             int h = ClassName.GetHashCode();
             h = h * 31 + (Namespace?.GetHashCode() ?? 0);
             h = h * 31 + Props.Count;
+            h = h * 31 + (AlwaysRebuild ? 1 : 0);
             return h;
         }
 
@@ -192,12 +204,18 @@ namespace AwAUI.CodeGen
         public static void EmitMembers(ComponentGlueModel model, StringBuilder sb, string indent)
         {
             string self = model.SelfType;
-            bool hasInit = false;
+            bool hasComparableInit = false;
             bool hasSettable = false;
             foreach (var p in model.Props)
             {
-                if (p.IsInitOnly) hasInit = true;
-                else hasSettable = true;
+                if (p.IsInitOnly)
+                {
+                    if (!p.IgnoreInEquality) hasComparableInit = true;
+                }
+                else
+                {
+                    hasSettable = true;
+                }
             }
 
             string i2 = indent + "    ";
@@ -210,10 +228,17 @@ namespace AwAUI.CodeGen
                 Line(sb, indent, "/// <summary>Props 相等比较（组件胶水，自动生成）。</summary>");
                 Line(sb, indent, "protected override bool PropsEqual(" + ComponentTypeName + " other)");
                 Line(sb, indent, "{");
-                Line(sb, i2, "var __o = other as " + self + ";");
-                Line(sb, i2, "if ((object)__o == null) return false;");
-                if (model.BaseHasGlue) Line(sb, i2, "if (!base.PropsEqual(other)) return false;");
-                EmitComparisonReturn(sb, i2, model.Props, includeInitOnly: true, onlyInitOnly: false);
+                if (model.AlwaysRebuild)
+                {
+                    Line(sb, i2, "return false;");
+                }
+                else
+                {
+                    Line(sb, i2, "var __o = other as " + self + ";");
+                    Line(sb, i2, "if ((object)__o == null) return false;");
+                    if (model.BaseHasGlue) Line(sb, i2, "if (!base.PropsEqual(other)) return false;");
+                    EmitComparisonReturn(sb, i2, model.Props, includeInitOnly: true, onlyInitOnly: false);
+                }
                 Line(sb, indent, "}");
             }
 
@@ -239,7 +264,7 @@ namespace AwAUI.CodeGen
                 Line(sb, indent, "}");
             }
 
-            if (hasInit && (model.Members & GlueMembers.CanAdoptProps) != 0)
+            if (hasComparableInit && (model.Members & GlueMembers.CanAdoptProps) != 0)
             {
                 if (!first) sb.Append('\n');
                 Line(sb, indent, "/// <summary>init Props 变化时不能沿用实例（组件胶水，自动生成）。</summary>");
@@ -258,6 +283,7 @@ namespace AwAUI.CodeGen
             var terms = new List<string>();
             foreach (var p in props)
             {
+                if (p.IgnoreInEquality) continue;
                 if (onlyInitOnly && !p.IsInitOnly) continue;
                 if (!includeInitOnly && p.IsInitOnly) continue;
                 string n = Escape(p.Name);

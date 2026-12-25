@@ -191,6 +191,7 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
         var usings = new List<string>();
         var usingLines = new List<string>();
         var interfaces = new List<string>();
+        var attributes = new List<string>();
         var typeParams = new List<string>();
         var constraints = new List<string>();
         var injectStubs = new List<(string RawType, string Name, bool IsOptional)>();
@@ -210,6 +211,7 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
                             break;
                         case DirectiveKind.Inherits: baseType = d.Value; break;
                         case DirectiveKind.Implements: interfaces.Add(d.Value); break;
+                        case DirectiveKind.Attribute: attributes.Add(d.Value); break;
                         case DirectiveKind.Inject:
                             if (Compiler.Analysis.MarkupValidator.TryParseInjectDirective(d.Value, out string rawType, out _, out string propName, out bool isOptional, out _, out _))
                             {
@@ -254,6 +256,8 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
         foreach (var u in usingLines)
             if (emittedProbeUsings.Add(CSharpEmitter.StripGlobalPrefix(u.Trim())))
                 sb.Append("using ").Append(u).Append(";\n");
+        foreach (var a in attributes)
+            sb.Append(a).Append('\n');
         sb.Append("public partial class ").Append(className);
         if (typeParams.Count > 0) sb.Append('<').Append(string.Join(", ", typeParams)).Append('>');
         sb.Append(" : ").Append(baseType);

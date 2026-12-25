@@ -402,5 +402,128 @@ public class GeneratorTests
             new[] { new GlueProp("Items", "global::System.Collections.Generic.List<U>", false), new GlueProp("Mode", "int", true) }, false));
     }
 
+    [Fact]
+    public void AlwaysRebuild_generates_PropsEqual_returning_false_while_still_adopting_props()
+    {
+        var (gen, diags, errors) = Run(Usings + """
+            public sealed class MutableVm { public string Label = "a"; }
+
+            [AlwaysRebuild]
+            public partial class VmView : Component
+            {
+                public MutableVm? ViewModel { get; set; }
+                public int Tag { get; init; }
+                protected override Node Build() => new Div();
+            }
+            """);
+        Assert.Empty(diags);
+        Assert.Empty(errors);
+        var code = Assert.Single(gen);
+        Assert.Contains("protected override bool PropsEqual(global::AwAUI.UI.Component other)\n    {\n        return false;\n    }", Normalize(code));
+        Assert.Contains("protected override void AdoptProps", code);
+        Assert.Contains("this.ViewModel = __o.ViewModel;", code);
+        Assert.Contains("protected override bool CanAdoptProps", code);
+
+        // Verify C# 7.3 compatibility for AlwaysRebuild + PropIgnore
+        var model = new ComponentGlueModel("A", Array.Empty<GlueContainingType>(), "VmView", null,
+            new[] { new GlueProp("ViewModel", "object", false), new GlueProp("Ignored", "int", false, ignoreInEquality: true) },
+            baseHasGlue: false, alwaysRebuild: true);
+        var tree = CSharpSyntaxTree.ParseText(ComponentGlueEmitter.EmitFile(model), new CSharpParseOptions(LanguageVersion.CSharp7_3));
+        Assert.Empty(tree.GetDiagnostics());
+    }
+
+    [Fact]
+    public void PropIgnore_excludes_property_from_PropsEqual_and_CanAdoptProps_but_adopts_on_rebuild()
+    {
+        var (gen, diags, errors) = Run(Usings + """
+            public partial class Card : Component
+            {
+                public string Title { get; set; } = "";
+                [PropIgnore]
+                public Action? OnPing { get; set; }
+                [PropIgnore]
+                public int IgnoredInit { get; init; }
+                protected override Node Build() => new Div();
+            }
+            """);
+        Assert.Empty(diags);
+        Assert.Empty(errors);
+        var code = Assert.Single(gen);
+        Assert.Contains("EqualityComparer<string>.Default.Equals(this.Title, __o.Title)", code);
+        Assert.DoesNotContain("Equals(this.OnPing", code);
+        Assert.DoesNotContain("Equals(this.IgnoredInit", code);
+        Assert.DoesNotContain("CanAdoptProps", code);
+        Assert.Contains("this.OnPing = __o.OnPing;", code);
+    }
+
+    [Fact]
+    public void AlwaysRebuild_and_PropIgnore_work_in_runtime_reconciliation()
+    {
+        var vm = new MutableVmBox { Text = "first" };
+        var ignoredCounter = new MutableVmBox { Text = "ignored" };
+        var tick = new State<int>(0);
+
+        var root = new UIRoot();
+        root.Mount(new Lambda
+        {
+            Render = () =>
+            {
+                int t = tick.Value;
+                return new Div
+                {
+                    Children =
+                    [
+                        new MutableVmChild { Box = vm },
+                        new IgnoredCallbackChild { Label = "same", Counter = ignoredCounter, Callback = () => _ = t },
+                    ],
+                };
+            },
+        });
+
+        Assert.Equal(1, vm.Builds);
+        Assert.Equal(1, ignoredCounter.Builds);
+        Assert.Equal("first", root.RootElement.ById("vm-text").TextContent);
+
+        // Mutate ViewModel in-place (same reference!) and trigger parent rebuild with new lambda closure
+        vm.Text = "second";
+        tick.Value = 1;
+        root.RunFrame();
+
+        // AlwaysRebuild child rebuilt despite identical vm reference; PropIgnore child skipped despite fresh closure
+        Assert.Equal(2, vm.Builds);
+        Assert.Equal("second", root.RootElement.ById("vm-text").TextContent);
+        Assert.Equal(1, ignoredCounter.Builds);
+    }
+
     static string Normalize(string s) => s.Replace("\r\n", "\n").TrimStart('﻿');
+}
+
+[AlwaysRebuild]
+internal sealed partial class MutableVmChild : Component
+{
+    public MutableVmBox? Box { get; set; }
+    protected override Node Build()
+    {
+        if (Box is not null) Box.Builds++;
+        return new Div { Id = "vm-text", Children = [new Text(Box?.Text ?? "")] };
+    }
+}
+
+internal sealed class MutableVmBox
+{
+    public string Text = "v1";
+    public int Builds;
+}
+
+internal sealed partial class IgnoredCallbackChild : Component
+{
+    public string Label { get; set; } = "";
+    public MutableVmBox? Counter { get; set; }
+    [PropIgnore]
+    public Action? Callback { get; set; }
+    protected override Node Build()
+    {
+        if (Counter is not null) Counter.Builds++;
+        return new Div { Id = "cb-text", Children = [new Text(Label)] };
+    }
 }

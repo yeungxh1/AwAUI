@@ -837,4 +837,87 @@ public class ScrollInputTests
         // Geometry MUST actually move on this exact frame (not get dropped by UpdateGeometry pruning sidebar-wrap!)
         Assert.Equal(initialTop - 80f, item0.BoundingRect.Top, 1);
     }
+
+    [Fact]
+    public void Focus_reveal_does_not_scroll_overflow_hidden_container()
+    {
+        var ctl = new ScrollController();
+        var app = new Lambda
+        {
+            Render = () => new Div
+            {
+                Id = "cell",
+                ScrollController = ctl,
+                Style = "width:100px; height:40px; overflow:hidden; display:flex;",
+                Children =
+                [
+                    new Div { Style = "width:140px; flex-shrink:0; height:30px;" },
+                    new Button { Id = "btn", Style = "width:60px; flex-shrink:0; height:30px;", Children = [new Text("Go")] },
+                ],
+            },
+        };
+        var (host, _, clock) = Create(app, smooth: false);
+        var root = host.Root.RootElement;
+        root.ById("btn").Focus();
+        host.RunFrame();
+        // Focus reveal must NOT shift an overflow: hidden container
+        Assert.Equal(0, ctl.Offset.X);
+        Assert.Equal(0, ctl.Offset.Y);
+
+        // Explicit programmatic ScrollIntoView still works on overflow: hidden per CSS Overflow
+        ctl.ScrollIntoView(root.ById("btn"));
+        Settle(host, clock);
+        Assert.True(ctl.Offset.X > 0);
+    }
+
+    [Fact]
+    public void Focus_reveal_in_mixed_overflow_x_hidden_y_auto_scrolls_y_without_shifting_x()
+    {
+        var ctl = new ScrollController();
+        var app = new Lambda
+        {
+            Render = () => new Div
+            {
+                Id = "mixed",
+                ScrollController = ctl,
+                Style = "width:120px; height:80px; overflow-x:hidden; overflow-y:auto;",
+                Children =
+                [
+                    new Div { Style = "width:260px; height:120px;" },
+                    new Div
+                    {
+                        Style = "display:flex; width:260px; height:30px;",
+                        Children =
+                        [
+                            new Div { Style = "width:180px; flex-shrink:0; height:30px;" },
+                            new Button { Id = "target", Style = "width:60px; flex-shrink:0; height:30px;", Children = [new Text("Ok")] },
+                        ],
+                    },
+                ],
+            },
+        };
+        var (host, _, _) = Create(app, smooth: false);
+        host.Root.RootElement.ById("target").Focus();
+        host.RunFrame();
+        Assert.Equal(0, ctl.Offset.X);
+        Assert.True(ctl.Offset.Y > 0);
+    }
+
+    [Fact]
+    public void HeadlessPlatform_classic_presets_enable_classic_scrollbars_and_wheel_interpolation()
+    {
+        var classicPlatform = HeadlessPlatform.CreateClassic(defaultScale: 1.5);
+        Assert.Equal(ScrollbarStyle.Classic, classicPlatform.DefaultScrollbarStyle);
+        Assert.True(classicPlatform.DefaultInterpolatePreciseWheel);
+        Assert.Equal(1.5, classicPlatform.DefaultScale);
+        var w1 = (HeadlessWindow)classicPlatform.CreateWindow(new WindowOptions { Size = new Size(300, 200) });
+        Assert.Equal(ScrollbarStyle.Classic, w1.PreferredScrollbarStyle);
+        Assert.True(w1.InterpolatePreciseWheel);
+
+        var overlayPlatform = new HeadlessPlatform();
+        var w2 = overlayPlatform.CreateClassicWindow(new WindowOptions { Size = new Size(300, 200) });
+        Assert.Equal(ScrollbarStyle.Classic, w2.PreferredScrollbarStyle);
+        var host = new UIHost(w2, new AwAUI.Render.SoftwareRenderBackend(), new AwAUI.Text.Testing.TestTextEngine(), overlayPlatform.Dispatcher);
+        Assert.Equal(ScrollbarStyle.Classic, host.Pipeline.ScrollbarStyle);
+    }
 }

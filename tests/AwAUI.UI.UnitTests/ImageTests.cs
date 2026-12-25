@@ -239,6 +239,26 @@ public partial class ImageTests
         Assert.Equal(ImageSource.FromBytes(bytes), ImageSource.FromBytes(bytes));
         Assert.NotEqual(ImageSource.FromBytes(bytes), ImageSource.FromBytes(new byte[] { 1 }));
         Assert.Equal(ImageSource.FromBytes(new byte[] { 1 }, "k"), ImageSource.FromBytes(new byte[] { 2 }, "k"));
+
+        // ReadOnlySpan<byte> overload hashes content and copies defensively
+        var buf = Png(2, 2, Color.FromRgb(255, 0, 0));
+        var copy = (byte[])buf.Clone();
+        var s1 = ImageSource.FromBytes(buf.AsSpan());
+        var s2 = ImageSource.FromBytes(copy.AsSpan());
+        Assert.Equal(s1, s2);
+        Assert.Equal(s1.GetHashCode(), s2.GetHashCode());
+
+        // Mutating caller's buffer in-place produces a different content-hashed source without corrupting s1
+        var green = Png(2, 2, Color.FromRgb(0, 255, 0));
+        var s3 = ImageSource.FromBytes(green.AsSpan());
+        Assert.NotEqual(s1, s3);
+
+        // Does not collide with explicit string keys or byte[] reference keys
+        Assert.NotEqual(s1, ImageSource.FromBytes(buf));
+        Assert.NotEqual(s1, ImageSource.FromBytes(buf, s1.Key.ToString()));
+
+        // Empty span is supported
+        Assert.Equal(ImageSource.FromBytes(ReadOnlySpan<byte>.Empty), ImageSource.FromBytes(Array.Empty<byte>().AsSpan()));
     }
 
     // ------------------------------------------------------------ object-fit

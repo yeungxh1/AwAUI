@@ -75,19 +75,19 @@ public sealed class Window
     /// </summary>
     public PlatformHandle? TryGetPlatformHandle() => _closed ? null : _host?.Window.TryGetPlatformHandle();
 
-    /// <summary>窗口内容；<see cref="Show()"/> 显示完成之后不能再改（换根请另开窗口）。在宿主配置回调中替换内容会自动同步挂载。</summary>
+    /// <summary>窗口内容；可在 <see cref="Show()"/> 前后替换，关闭后不可再改。替换时保留宿主级主题与样式表并触发整帧刷新。</summary>
     public Node? Content
     {
         get => _content;
         set
         {
-            if (_shown) throw new InvalidOperationException("Content cannot be changed after the window is shown.");
+            if (_closed) throw new InvalidOperationException("Content cannot be changed after the window is closed.");
             if (ReferenceEquals(_content, value)) return;
             _content = value;
-            if (_host is { } host && host.Root.RootNode is not null)
+            if (_host is { } host && (_shown || host.Root.RootNode is not null))
             {
                 if (value is not null) host.Mount(value);
-                else host.Root.Unmount();
+                else host.Unmount();
             }
         }
     }

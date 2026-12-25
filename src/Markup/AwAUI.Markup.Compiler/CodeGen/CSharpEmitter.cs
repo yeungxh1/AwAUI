@@ -404,7 +404,7 @@ public static class CSharpEmitter
             var codeTexts = new List<string>();
             foreach (var c in codeBlocks) codeTexts.Add(c.Code);
             var scannedCodeMembers = codeTexts.Count > 0 ? CodeMembers.Scan(codeTexts) : null;
-            var classInfo = _options.ClassInfo ?? SyntacticClassInfo(codeTexts, hasInherits && !IsComponentBase(baseType));
+            var classInfo = _options.ClassInfo ?? SyntacticClassInfo(codeTexts, attributes, hasInherits && !IsComponentBase(baseType));
             foreach (var t in classInfo.StateBindTargets) _stateTargets.Add(t);
             foreach (var m in classInfo.ReactiveMembers) _reactiveMembers.Add(m);
             if (scannedCodeMembers != null)
@@ -676,7 +676,7 @@ public static class CSharpEmitter
             return t == DefaultBase || t == "AwAUI.UI.Component" || t == "Component";
         }
 
-        ComponentClassInfo SyntacticClassInfo(List<string> codeTexts, bool assumeBaseGlue)
+        ComponentClassInfo SyntacticClassInfo(List<string> codeTexts, List<DirectiveSyntax> classAttributes, bool assumeBaseGlue)
         {
             var members = CodeMembers.Scan(codeTexts);
             var targets = new List<string>();
@@ -686,8 +686,34 @@ public static class CSharpEmitter
                 if (name.StartsWith("this.", StringComparison.Ordinal)) name = name.Substring(5).Trim();
                 if (members.StateMembers.Contains(name)) targets.Add(b);
             }
+            bool alwaysRebuild = false;
+            foreach (var a in classAttributes)
+            {
+                if (ContainsAttributeName(a.Value, "AlwaysRebuild"))
+                {
+                    alwaysRebuild = true;
+                    break;
+                }
+            }
             return new ComponentClassInfo(members.Props, assumeBaseGlue, members.DeclaresPropsEqual, members.DeclaresAdoptProps,
-                members.DeclaresCanAdoptProps, targets, new List<string>(members.ReactiveMembers));
+                members.DeclaresCanAdoptProps, targets, new List<string>(members.ReactiveMembers), alwaysRebuild);
+        }
+
+        static bool ContainsAttributeName(string attrText, string shortName)
+        {
+            if (string.IsNullOrWhiteSpace(attrText)) return false;
+            string fullName = shortName + "Attribute";
+            int i = 0;
+            while (i < attrText.Length)
+            {
+                while (i < attrText.Length && !char.IsLetter(attrText[i]) && attrText[i] != '_') i++;
+                if (i >= attrText.Length) break;
+                int start = i;
+                while (i < attrText.Length && (char.IsLetterOrDigit(attrText[i]) || attrText[i] == '_')) i++;
+                string ident = attrText.Substring(start, i - start);
+                if (ident == shortName || ident == fullName) return true;
+            }
+            return false;
         }
 
         static ComponentGlueModel? GlueModel(string className, string typeParams, ComponentClassInfo info)
@@ -696,8 +722,8 @@ public static class CSharpEmitter
             var props = new List<GlueProp>(info.Props.Count);
             foreach (var p in info.Props)
             {
-                props.Add(new GlueProp(p.Name, p.TypeName, p.IsInitOnly));
-                if (p.IsInitOnly) needed |= GlueMembers.CanAdoptProps;
+                props.Add(new GlueProp(p.Name, p.TypeName, p.IsInitOnly, p.IgnoreInEquality));
+                if (p.IsInitOnly && !p.IgnoreInEquality) needed |= GlueMembers.CanAdoptProps;
             }
             var declared = GlueMembers.None;
             if (info.DeclaresPropsEqual) declared |= GlueMembers.PropsEqual;
@@ -705,7 +731,7 @@ public static class CSharpEmitter
             if (info.DeclaresCanAdoptProps) declared |= GlueMembers.CanAdoptProps;
             var members = needed & ~declared;
             if (members == GlueMembers.None) return null;
-            return new ComponentGlueModel(null, Array.Empty<GlueContainingType>(), className, typeParams, props, info.BaseHasGlue, members);
+            return new ComponentGlueModel(null, Array.Empty<GlueContainingType>(), className, typeParams, props, info.BaseHasGlue, members, info.AlwaysRebuild);
         }
 
         // ------------------------------------------------------------ 节点

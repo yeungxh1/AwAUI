@@ -396,14 +396,17 @@ public sealed class UIRoot
         RunFrame();
     }
 
+    /// <summary>当前是否正处于帧执行或管线运行过程中。</summary>
+    internal bool IsInFrame => _inFrame || _inPipeline;
+
     /// <summary>
     /// 登记待挂载的根节点但不执行帧；随后的 <see cref="RunFrame"/> 完成挂载。
-    /// 宿主在首帧前运行配置回调（主题、服务容器等）时使用，避免挂载帧在配置前白做一遍样式与布局。
+    /// 宿主在首帧前运行配置回调（主题、服务容器等）或帧内替换根内容时使用。
     /// </summary>
-    internal void SetPendingRoot(Node root)
+    internal void SetPendingRoot(Node? root)
     {
         VerifyAccess();
-        _pendingRoot = root ?? throw new ArgumentNullException(nameof(root));
+        _pendingRoot = root;
         _rootDirty = true;
     }
 

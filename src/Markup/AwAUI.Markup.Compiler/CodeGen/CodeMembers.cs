@@ -270,7 +270,8 @@ internal sealed class CodeMembers
         AccessorInfo(s, i0 + 1, close, out bool publicGet, out bool publicSet, out bool publicInit);
         if (!publicGet || !(publicSet || publicInit)) return;
         if (!propNames.Add(memberName)) return;
-        Props.Add(new ComponentPropDeclaration(memberName, type, isInitOnly: publicInit && !publicSet));
+        bool ignoreInEquality = HasAttr(attrs, "PropIgnore", out _);
+        Props.Add(new ComponentPropDeclaration(memberName, type, isInitOnly: publicInit && !publicSet, ignoreInEquality: ignoreInEquality));
     }
 
     /// <summary>成员头部的修饰符（含特性之后的部分）；<paramref name="typeStart"/> 为第一个非修饰符的位置。</summary>

@@ -174,7 +174,7 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
         var needed = GlueMembers.PropsEqual | GlueMembers.AdoptProps;
         foreach (var p in props)
         {
-            if (p.IsInitOnly)
+            if (p.IsInitOnly && !p.IgnoreInEquality)
             {
                 needed |= GlueMembers.CanAdoptProps;
                 break;
@@ -187,8 +187,9 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
             return new GlueDiagnosticsOnly(diagnostics.ToImmutableArray());
         }
 
+        bool alwaysRebuild = IComponentSymbolContract.HasAlwaysRebuildAttribute(symbol);
         string? ns = symbol.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() : null;
-        var glue = new ComponentGlueModel(ns, containers, symbol.Name, TypeParameterList(symbol), props, baseHasGlue, members);
+        var glue = new ComponentGlueModel(ns, containers, symbol.Name, TypeParameterList(symbol), props, baseHasGlue, members, alwaysRebuild);
         return new GlueEmitUnit(glue, HintName(symbol), diagnostics.ToImmutableArray());
     }
 
@@ -228,7 +229,8 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
         {
             if (!IComponentSymbolContract.TryGetComponentProp(m, out var p, out bool isInitOnly)) continue;
             if (!names.Add(p.Name)) continue; // 重写的属性只处理一次
-            props.Add(new GlueProp(p.Name, p.Type.ToDisplayString(TypeFormat), isInitOnly));
+            bool ignore = IComponentSymbolContract.HasPropIgnoreAttribute(p);
+            props.Add(new GlueProp(p.Name, p.Type.ToDisplayString(TypeFormat), isInitOnly, ignore));
         }
     }
 

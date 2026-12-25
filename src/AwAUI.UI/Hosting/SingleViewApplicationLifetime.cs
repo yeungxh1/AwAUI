@@ -30,6 +30,7 @@ public sealed class SingleViewApplicationLifetime : ApplicationLifetime
     readonly RenderBackend _renderer;
     readonly TextEngine _textEngine;
     UIHost? _host;
+    IDisposable? _syncContextScope;
     int _exitCode;
     bool _attached;
     bool _exitRequested;
@@ -41,6 +42,9 @@ public sealed class SingleViewApplicationLifetime : ApplicationLifetime
         _renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
         _textEngine = textEngine ?? throw new ArgumentNullException(nameof(textEngine));
     }
+
+    /// <summary>是否在挂载期间安装 <see cref="AwAUI.Threading.AwAUISynchronizationContext"/>（默认 false）。</summary>
+    public bool UseSynchronizationContext { get; set; }
 
     /// <summary>要挂载到视图上的根组件；由 <see cref="Application.OnFrameworkInitializationCompleted"/> 设置。</summary>
     public Node? MainView { get; set; }
@@ -83,6 +87,9 @@ public sealed class SingleViewApplicationLifetime : ApplicationLifetime
 
         try
         {
+            if (UseSynchronizationContext)
+                _syncContextScope = AwAUI.Threading.AwAUISynchronizationContext.Install(_platform.Dispatcher);
+
             application.Initialize();
             application.OnFrameworkInitializationCompleted();
             RaiseStartup(new StartupEventArgs(Args));
@@ -109,6 +116,8 @@ public sealed class SingleViewApplicationLifetime : ApplicationLifetime
         }
         catch
         {
+            _syncContextScope?.Dispose();
+            _syncContextScope = null;
             _host?.Dispose();
             _host = null;
             Application.ClearCurrent(application);
@@ -142,6 +151,8 @@ public sealed class SingleViewApplicationLifetime : ApplicationLifetime
         }
         finally
         {
+            _syncContextScope?.Dispose();
+            _syncContextScope = null;
             _host?.Dispose();
             _host = null;
             Application.ClearCurrent(application);

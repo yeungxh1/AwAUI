@@ -42,10 +42,25 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
     Action<Application>? _configureApplication;
     bool _tableLayout;
     bool _inlineFormatting;
+    bool _useSynchronizationContext;
     bool _disposed;
 
     /// <summary>派生类型的自身引用，用于链式返回。</summary>
     protected TSelf Self => (TSelf)this;
+
+    /// <summary>是否请求在 UI 线程安装 <see cref="AwAUI.Threading.AwAUISynchronizationContext"/>（默认 false，按需开启）。</summary>
+    protected bool IsSynchronizationContextEnabled => _useSynchronizationContext;
+
+    /// <summary>
+    /// 可选启用 UI 线程的 <see cref="AwAUI.Threading.AwAUISynchronizationContext"/>，使事件处理器和 ViewModel 中的
+    /// <c>await</c> 续延默认回到 UI 线程执行。默认关闭，显式调用后生效。
+    /// </summary>
+    public TSelf UseSynchronizationContext(bool enabled = true)
+    {
+        ThrowIfDisposed();
+        _useSynchronizationContext = enabled;
+        return Self;
+    }
 
     /// <summary>构建器是否已经释放（运行结束后自动释放）。</summary>
     protected bool IsDisposed => _disposed;
@@ -519,6 +534,7 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
         PrepareApplication(application);
         var lifetime = new SingleViewApplicationLifetime(window, platform, renderer, textEngine)
         {
+            UseSynchronizationContext = _useSynchronizationContext,
             HostConfiguring = host => ConfigureHostBeforeMount(host, context, primary: true),
             HostConfigured = host => _configureMountedHost?.Invoke(host, context),
         };

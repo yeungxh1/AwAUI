@@ -294,11 +294,11 @@ public partial class ApplicationLifetimeTests
                 Assert.Same(replacement, capturedHost!.Root.RootNode);
                 Assert.Equal(0, oldMounts);
                 Assert.Equal(1, newMounts);
-                Assert.Throws<InvalidOperationException>(() => w.Content = new Blank());
                 w.Close();
             };
 
             lifetime.Start();
+            Assert.Throws<InvalidOperationException>(() => window.Content = new Blank());
         }
         finally
         {
@@ -334,6 +334,56 @@ public partial class ApplicationLifetimeTests
             };
 
             lifetime.Start();
+        }
+        finally
+        {
+            Application.ClearCurrent(app);
+        }
+    }
+
+    [Fact]
+    public void Replacing_window_content_after_show_remounts_preserves_styles_and_clears_on_null()
+    {
+        var lifetime = NewLifetime(out var platform);
+        var app = new Application { Lifetime = lifetime };
+        app.Styles.Add(AwAUI.Css.StyleSheet.Parse("#panel { background: #10b981; width: 80px; height: 40px; }"));
+        Application.SetCurrent(app);
+        try
+        {
+            var window = new Window(new WindowOptions { Title = "PostShowContent", Size = new AwAUI.Size(200, 120) });
+            lifetime.MainWindow = window;
+            window.Opened += w =>
+            {
+                var host = w.Host!;
+                // Initially shown with null Content -> assign after Show()
+                Assert.Null(host.Root.RootNode);
+                w.Content = new Div { Id = "panel" };
+                platform.RunFrame();
+                Assert.NotNull(host.Root.RootElement.ById("panel"));
+                var greenPixel = ((HeadlessWindow)host.Window).Framebuffer!.GetPixel(20, 20);
+                Assert.True(greenPixel.G > greenPixel.R && greenPixel.G > 0.5f);
+
+                // Replace with different content node after Show()
+                w.Content = new Div { Id = "second", Style = "background: #ef4444; width: 80px; height: 40px;" };
+                platform.RunFrame();
+                Assert.Single(host.Root.RootElement.Children);
+                Assert.Equal("second", host.Root.RootElement.ById("second").Id);
+                var redPixel = ((HeadlessWindow)host.Window).Framebuffer!.GetPixel(20, 20);
+                Assert.True(redPixel.R > redPixel.G && redPixel.R > 0.5f);
+
+                // Clear content to null after Show() -> unmounts & clears pixels without stale visuals
+                w.Content = null;
+                platform.RunFrame();
+                Assert.Null(host.Root.RootNode);
+                Assert.Empty(host.Root.RootElement.Children);
+                var clearedPixel = ((HeadlessWindow)host.Window).Framebuffer!.GetPixel(20, 20);
+                Assert.NotEqual(redPixel, clearedPixel);
+
+                w.Close();
+            };
+
+            lifetime.Start();
+            Assert.Throws<InvalidOperationException>(() => window.Content = new Div());
         }
         finally
         {
