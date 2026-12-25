@@ -37,6 +37,7 @@ public sealed partial class DrawingContext : IDisposable
     readonly Stack<State> _stack = new();
     Stack<LayerState>? _layerStates;
     State _state = new(Matrix3x2.Identity, null, 0);
+    Matrix3x2? _localCaptureOuterCtm;
     Rect _bounds = Rect.Empty;
     bool _hasBackdrop;
     bool _hasVisualSlot;
@@ -77,10 +78,69 @@ public sealed partial class DrawingContext : IDisposable
     }
 
     /// <summary>当前变换（相对录制根）。</summary>
-    public Matrix3x2 CurrentTransform => _state.Ctm;
+    public Matrix3x2 CurrentTransform => _localCaptureOuterCtm is { } outer ? _state.Ctm * outer : _state.Ctm;
 
     /// <summary>当前 Save/PushLayer 嵌套深度。</summary>
     public int Depth => _stack.Count;
+
+    /// <summary>当前栈中是否存在尚未关闭的隔离图层（PushLayer / PushPerspectiveLayer）。</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public bool HasOpenLayer
+    {
+        get
+        {
+            if (_state.IsLayer) return true;
+            foreach (var s in _stack)
+                if (s.IsLayer) return true;
+            return false;
+        }
+    }
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public readonly struct LocalBoundsScope
+    {
+        internal readonly Rect Bounds;
+        internal readonly Matrix3x2? OuterCtm;
+        internal readonly Matrix3x2 Ctm;
+        internal readonly Rect? Clip;
+        internal readonly byte Flags;
+
+        internal LocalBoundsScope(Matrix3x2 ctm, Rect? clip, byte flags, Rect bounds, Matrix3x2? outerCtm)
+        {
+            Ctm = ctm;
+            Clip = clip;
+            Flags = flags;
+            Bounds = bounds;
+            OuterCtm = outerCtm;
+        }
+    }
+
+    /// <summary>
+    /// 在不向命令流写入任何指令的前提下，隔离统计后续录制在当前局部坐标系下的绘制包围盒（用于捕获
+    /// <c>DrawingSurface(ClipToBounds = false)</c> 的实际越界绘制范围）。
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public LocalBoundsScope BeginLocalBoundsCapture()
+    {
+        var scope = new LocalBoundsScope(_state.Ctm, _state.Clip, _state.Flags, _bounds, _localCaptureOuterCtm);
+        _localCaptureOuterCtm = _localCaptureOuterCtm is { } outer ? _state.Ctm * outer : _state.Ctm;
+        _state = new State(Matrix3x2.Identity, null, StateCtmIdentity);
+        _bounds = Rect.Empty;
+        return scope;
+    }
+
+    /// <summary>结束局部包围盒捕获，恢复外层状态并把捕获到的局部范围并入外层 <see cref="DisplayList.Bounds"/>。</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Rect EndLocalBoundsCapture(in LocalBoundsScope scope)
+    {
+        var localBounds = _bounds;
+        _state = new State(scope.Ctm, scope.Clip, scope.Flags);
+        _bounds = scope.Bounds;
+        _localCaptureOuterCtm = scope.OuterCtm;
+        if (!localBounds.IsEmpty && localBounds.IsFinite)
+            Include(localBounds);
+        return localBounds;
+    }
 
     /// <summary>当前已写入的命令字节数（用于在录制过程中记录层边界区间 <c>[startByte, endByte)</c>）。</summary>
     public int CommandByteLength => _length;

@@ -793,6 +793,22 @@ public sealed partial class RenderPipeline
     /// <summary>字形向行内方向悬垂的估计上限（斜体、负侧边距），按字号计。</summary>
     const float GlyphOverhangEm = 0.3f;
 
+    /// <summary>
+    /// 与 <c>ShadowRasterizer</c> / <c>FrameRecorder</c> 一致的外阴影模糊外扩量（逻辑像素）：
+    /// <c>sigma = blur * 0.5 * scale</c>，<c>margin = ceil(sigma * 3) + 1</c> 设备像素，换算为逻辑像素即
+    /// <c>ceil(blur * 1.5) + ceil(1 / scale)</c>。
+    /// </summary>
+    internal static float BoxShadowBlurOutset(float blur, float scale)
+    {
+        if (!(blur > 0f)) return 0f;
+        if (float.IsInfinity(blur)) return 1e6f;
+        float s = MathF.Max(0.25f, scale);
+        return MathF.Ceiling(blur * 1.5f) + MathF.Ceiling(1f / s);
+    }
+
+    static float ClampInkOverflow(double v) =>
+        v > 0 && !double.IsNaN(v) ? (double.IsInfinity(v) ? 1e6f : (float)Math.Min(v, 1e6)) : 0f;
+
     Rect OwnInk(RenderBox b)
     {
         var r = b.Border;
@@ -803,7 +819,7 @@ public sealed partial class RenderPipeline
         {
             foreach (var sh in s.BoxShadow.Shadows)
                 if (!sh.Inset && !s.ResolveColor(sh.Color).IsTransparent)
-                    grow = Math.Max(grow, Math.Abs(sh.OffsetX) + Math.Abs(sh.OffsetY) + sh.Blur + Math.Max(0, sh.Spread));
+                    grow = Math.Max(grow, Math.Abs(sh.OffsetX) + Math.Abs(sh.OffsetY) + BoxShadowBlurOutset(sh.Blur, _scale) + Math.Max(0, sh.Spread));
         }
         if (s.OutlineStyle is not (CssLineStyle.None or CssLineStyle.Hidden))
             grow = Math.Max(grow, Math.Abs(s.OutlineOffset.Resolve(0)) + s.OutlineWidth);
@@ -813,6 +829,23 @@ public sealed partial class RenderPipeline
         if (_tableLayout && b.Kind == BoxKind.Container) grow = Math.Max(grow, CollapsedBorderReach(b));
         if (!(grow >= 0) || float.IsInfinity(grow)) grow = 1e6f;
         if (grow > 0) r = r.Inflate(grow + 1);
+        if (b.Kind == BoxKind.Replaced && b.Replaced is { } replaced)
+        {
+            var ov = replaced.InkOverflow;
+            if (!ov.IsZero)
+            {
+                var local = LocalContentRect(b);
+                float cl = b.Border.X + local.X;
+                float ct = b.Border.Y + local.Y;
+                float cr = b.Border.X + local.Right;
+                float cb = b.Border.Y + local.Bottom;
+                float ol = ClampInkOverflow(ov.Left);
+                float ot = ClampInkOverflow(ov.Top);
+                float or_ = ClampInkOverflow(ov.Right);
+                float ob = ClampInkOverflow(ov.Bottom);
+                r = Union(r, Rect.FromLTRB(cl - ol - 1f, ct - ot - 1f, cr + or_ + 1f, cb + ob + 1f));
+            }
+        }
         if (b.Paragraph is { IsEmpty: false } para)
         {
             // 段落文本可能溢出内容盒（nowrap、不可断的长词）
@@ -3449,13 +3482,65 @@ public sealed partial class RenderPipeline
         int backdropBefore = dc.BackdropCommandCount;
         dc.Save();
         dc.Translate(b.Border.X + rect.X + shiftX, b.Border.Y + rect.Y + shiftY);
-        content.Paint(dc, new Rect(0, 0, rect.Width, rect.Height), style, _scale);
+        if (content.TracksUnclippedPaintBounds)
+        {
+            var scope = dc.BeginLocalBoundsCapture();
+            Rect localBounds;
+            try
+            {
+                content.Paint(dc, new Rect(0, 0, rect.Width, rect.Height), style, _scale);
+            }
+            finally
+            {
+                localBounds = dc.EndLocalBoundsCapture(in scope);
+            }
+            UpdateUnclippedReplacedOverflow(dc, content, b, rect, localBounds);
+        }
+        else
+        {
+            content.Paint(dc, new Rect(0, 0, rect.Width, rect.Height), style, _scale);
+        }
         dc.Restore();
         if (dc.BackdropCommandCount > backdropBefore)
         {
             // 自定义 DrawingSurface 内部调用了 DrawBackdrop：登记背板脏区，确保背景动画能触发重采样
             var read = rect.Offset(b.Border.X, b.Border.Y).Inflate(72f);
             AddBackdrop(b.Element, read);
+        }
+    }
+
+    void UpdateUnclippedReplacedOverflow(DrawingContext dc, ReplacedContent content, RenderBox b, Rect localContent, Rect localBounds)
+    {
+        var measured = localBounds.IsEmpty || !localBounds.IsFinite
+            ? AwAUI.Platform.Thickness.Zero
+            : new AwAUI.Platform.Thickness(
+                MathF.Max(0f, -localBounds.Left),
+                MathF.Max(0f, -localBounds.Top),
+                MathF.Max(0f, localBounds.Right - localContent.Width),
+                MathF.Max(0f, localBounds.Bottom - localContent.Height));
+
+        if (!content.UpdateRecordedOverflow(measured)) return;
+
+        var prevInk = b.Ink;
+        var updatedOwn = OwnInk(b);
+        FinishInk(b, updatedOwn);
+        for (var p = b.Element.Parent; p is not null; p = p.Parent)
+        {
+            if (p.Render is not { HasBox: true } pb) continue;
+            var prevParentInk = pb.Ink;
+            Rect parentContent = pb.Kind == BoxKind.Container ? UnionChildInk(p, pb, OwnInk(pb)) : OwnInk(pb);
+            if (_markers.Count > 0 && pb.Kind != BoxKind.Container && GetMarker(p)?.Render is { HasBox: true } mb)
+                parentContent = Union(parentContent, mb.Ink);
+            FinishInk(pb, parentContent);
+            if (pb.Ink.Equals(prevParentInk)) break;
+        }
+        bool grew = !ContainsRect(prevInk, b.Ink);
+        if (grew)
+        {
+            if (!_damageAll)
+                AddDamage(DamageInk(b, allowRecolor: false));
+            if (dc.HasOpenLayer)
+                b.Element.MarkDirty(ElementDirtyFlags.Paint);
         }
     }
 

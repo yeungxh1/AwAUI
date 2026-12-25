@@ -4,6 +4,7 @@ using AwAUI.Css;
 using AwAUI.Css.Values;
 using AwAUI.Graphics;
 using AwAUI.Layout;
+using AwAUI.Platform;
 using AwAUI.Svg;
 using AwAUI.Text;
 
@@ -248,6 +249,15 @@ internal closed class ReplacedContent
 
     /// <summary>本轮绘制中是否具有仅在遍历时才会触发的副作用（例如动画图片需要推进可见性节拍）。为 false 时不打断单元命中表缓存。</summary>
     internal virtual bool HasPaintSideEffect => false;
+
+    /// <summary>内容盒之外的绘制溢出边距（逻辑像素，用于 <c>RenderPipeline.OwnInk</c> 膨胀脏区与剔除边界）。</summary>
+    internal virtual Thickness InkOverflow => Thickness.Zero;
+
+    /// <summary>是否允许在未裁剪到内容盒时自动捕获本次录制的实际局部包围盒，避免越界绘制污染局部重绘帧缓存。</summary>
+    internal virtual bool TracksUnclippedPaintBounds => false;
+
+    /// <summary>更新录制阶段测得的局部越界溢出边距；范围变化时返回 <c>true</c>。</summary>
+    internal virtual bool UpdateRecordedOverflow(Thickness overflow) => false;
 
     /// <summary>本轮绘制中可见（录制或只遍历都会调用）。</summary>
     public virtual void NotePainted() { }
