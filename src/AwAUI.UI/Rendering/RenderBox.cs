@@ -645,7 +645,7 @@ internal sealed partial class RenderBox : AwAUI.Css.Selectors.StyleElement
     internal void ClearEffects()
     {
         if (_effects is not { } fx) return;
-        if (fx.VisualSlotId == 0 && !fx.HasVisualMatrix && !Element.HasVisualSlotOrOverride)
+        if (fx.VisualSlotId == 0 && fx.TranslationSlot == 0 && !fx.HasVisualMatrix && !Element.HasVisualSlotOrOverride)
         {
             _effects = null;
             return;

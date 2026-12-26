@@ -264,7 +264,8 @@ public sealed partial class RenderPipeline
     internal void EnsureEffects(RenderBox b)
     {
         var s = b.Kind == BoxKind.AnonymousText ? null : b.TranslationBasis;
-        if (b.TranslationSlot != 0 && (s is not { IsAnimatedSample: true } || !b.HasBox || !HasTransformStyle(s)))
+        if (b.TranslationSlot != 0 && _incremental && _dc is not null && _suppress == 0
+            && (s is not { IsAnimatedSample: true } || !b.HasBox || !HasTransformStyle(s)))
             ReleaseTranslationSlot(b);
         bool hasParentPersp = TryGetParentPerspectiveStyle(b, out var parentStyle, out var parentBorder);
         // 绝大多数元素无任何几何/滤镜/裁剪效果：直接清空并返回，不分配 BoxEffects 附加对象
@@ -1052,9 +1053,10 @@ public sealed partial class RenderPipeline
         bool hasVisualSlot = ctx.Element.HasVisualSlotOrOverride;
         if (!translation && ctx.TranslationSlot != 0)
         {
-            // 子树快照会重新使用命中空间，但不能释放当前屏幕仍在引用的槽。
+            // 子树快照、复用缓存单元的命中遍历（_dc 为 null）以及被 opacity: 0 抑制的遍历都会保留既有 DisplayList，
+            // 不能释放其中仍在引用的平移槽。
             if (!_incremental) ctx.TranslationSerial = 0;
-            else ReleaseTranslationSlot(ctx);
+            else if (_dc is not null && _suppress == 0) ReleaseTranslationSlot(ctx);
         }
         if (!ctx.HasEffects && !hasVisualSlot && !translation) return true;
         if (ctx.EffectsInvisible) return false;

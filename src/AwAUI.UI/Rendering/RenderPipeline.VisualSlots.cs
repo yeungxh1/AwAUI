@@ -193,6 +193,7 @@ public sealed partial class RenderPipeline
         box.TranslationSlot = 0;
         box.TranslationSerial = 0;
         _activeVisualSlotCount--;
+        InvalidateCache(box);
     }
 
     // 只允许宿主逐帧使用槽表的平面叶子。快照、场景树及普通离线 DisplayList 仍录制绝对矩阵。

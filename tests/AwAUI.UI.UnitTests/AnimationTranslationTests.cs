@@ -303,4 +303,183 @@ public class AnimationTranslationTests
         Assert.NotSame(frame, scene.P.Frame);
         SamePixels(scene, reference);
     }
+
+    [Fact]
+    public void Reusing_cached_ancestor_unit_preserves_translation_slot_for_animated_descendant()
+    {
+        // Mirrors Switch thumb (translateX(18px)) inside a Dialog/TabsContent with fill-mode: both:
+        // descendants inherit IsAnimatedSample=true, so the thumb records a TranslationSlot inside
+        // the panel's cached DisplayList. Repainting an unrelated sibling reuses the panel cache
+        // and runs hit-test traversal with _dc == null — that traversal must not free the live slot.
+        const string css = """
+            #dialog { position: relative; width: 160px; height: 90px; background: white; }
+            #sibling { width: 40px; height: 14px; background: #ccc; }
+            #sibling.alt { background: #444; }
+            @keyframes panel-in { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: translateX(0px); } }
+            #panel { width: 140px; height: 50px; overflow: hidden; animation: panel-in 100ms linear both; }
+            #panel.dirty { background: #f8f8f8; }
+            #track { display: flex; align-items: center; width: 42px; height: 24px; padding: 3px; background: #1d6bf3; border-radius: 12px; }
+            #thumb { width: 18px; height: 18px; background: #ffffff; border-radius: 9px; box-shadow: 0 1px 2px #00000033; transform: translateX(18px); }
+            """;
+
+        PipelineHarness Create(bool slots, State<bool> siblingAlt, State<bool> panelDirty, State<bool> hidden, out ManualUIClock clock)
+        {
+            clock = new ManualUIClock();
+            var h = new PipelineHarness(new Lambda
+            {
+                Render = () => new Div
+                {
+                    Id = "dialog",
+                    Style = hidden.Value ? "opacity: 0;" : null,
+                    Children =
+                    [
+                        new Div { Id = "sibling", Class = siblingAlt.Value ? "alt" : "" },
+                        new Div
+                        {
+                            Id = "panel",
+                            Class = panelDirty.Value ? "dirty" : "",
+                            Children =
+                            [
+                                new Div
+                                {
+                                    Id = "track",
+                                    Children = [new Span { Id = "thumb" }],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            }, css, 180, 100, 1, deferMount: true);
+            h.Pipeline.BuildLayerTree = false;
+            h.Pipeline.ReuseRootDisplayListBuffer = slots;
+            h.Root.Clock = clock;
+            h.MountNow();
+            h.Root.RunFrame();
+            return h;
+        }
+
+        var sibA = new State<bool>(false);
+        var panelA = new State<bool>(false);
+        var hideA = new State<bool>(false);
+        var sibB = new State<bool>(false);
+        var panelB = new State<bool>(false);
+        var hideB = new State<bool>(false);
+
+        var actual = Create(true, sibA, panelA, hideA, out var clockA);
+        var reference = Create(false, sibB, panelB, hideB, out var clockB);
+
+        void StepBoth(int ms)
+        {
+            clockA.Advance(TimeSpan.FromMilliseconds(ms));
+            clockB.Advance(TimeSpan.FromMilliseconds(ms));
+            actual.Root.RunFrame();
+            reference.Root.RunFrame();
+        }
+
+        void AssertSamePixels(string step)
+        {
+            using var a = actual.Render();
+            using var b = reference.Render();
+            Assert.True(a.ToRgbaUnpremultiplied().AsSpan().SequenceEqual(b.ToRgbaUnpremultiplied()), step);
+        }
+
+        // Let panel-in finish so panel settles at opacity: 1 and records a TranslationSlot for #thumb.
+        StepBoth(150);
+        AssertSamePixels("after panel settle");
+        uint slot = actual.El("thumb").Render!.TranslationSlot;
+        Assert.NotEqual(0u, slot);
+
+        // Alternate sibling repaints (panel cache REUSED, _dc == null hit-test traversal)
+        // and panel repaints (panel re-recorded): slot and pixels must stay identical every frame.
+        for (int i = 0; i < 4; i++)
+        {
+            sibA.Value = sibB.Value = !sibA.Value;
+            StepBoth(16);
+            Assert.Equal(slot, actual.El("thumb").Render!.TranslationSlot);
+            AssertSamePixels($"sibling repaint {i}");
+
+            panelA.Value = panelB.Value = !panelA.Value;
+            StepBoth(16);
+            Assert.Equal(slot, actual.El("thumb").Render!.TranslationSlot);
+            AssertSamePixels($"panel repaint {i}");
+        }
+
+        // Ancestor opacity: 0 (_suppress > 0) -> back to opacity: 1 must not corrupt cached panel's slot.
+        hideA.Value = hideB.Value = true;
+        StepBoth(16);
+        AssertSamePixels("hidden opacity 0");
+
+        hideA.Value = hideB.Value = false;
+        StepBoth(16);
+        Assert.Equal(slot, actual.El("thumb").Render!.TranslationSlot);
+        AssertSamePixels("restored opacity 1");
+    }
+
+    [Fact]
+    public void Animation_settling_at_matching_static_transform_releases_slot_and_preserves_pixels()
+    {
+        const string css = """
+            #parent { width: 150px; height: 72px; overflow: hidden; }
+            #sibling { width: 12px; height: 12px; background: #888; }
+            #sibling.alt { background: #222; }
+            @keyframes settle { 0% { transform: translateX(0px); } 50% { transform: translateX(40px); } 100% { transform: translateX(40px); } }
+            #tile { position: absolute; left: 8px; top: 8px; width: 20px; height: 20px; background: red; border-radius: 3px; transform: translateX(40px); animation: settle 100ms linear; }
+            """;
+
+        PipelineHarness Create(bool slots, State<bool> sibAlt, out ManualUIClock clock)
+        {
+            clock = new ManualUIClock();
+            var h = new PipelineHarness(new Lambda
+            {
+                Render = () => new Div
+                {
+                    Id = "parent",
+                    Children =
+                    [
+                        new Div { Id = "sibling", Class = sibAlt.Value ? "alt" : "" },
+                        new Div { Id = "tile" },
+                    ],
+                },
+            }, css, 180, 90, 1, deferMount: true);
+            h.Pipeline.BuildLayerTree = false;
+            h.Pipeline.ReuseRootDisplayListBuffer = slots;
+            h.Root.Clock = clock;
+            h.MountNow();
+            h.Root.RunFrame();
+            return h;
+        }
+
+        var sibA = new State<bool>(false);
+        var sibB = new State<bool>(false);
+        var actual = Create(true, sibA, out var clockA);
+        var reference = Create(false, sibB, out var clockB);
+
+        void StepBoth(int ms)
+        {
+            clockA.Advance(TimeSpan.FromMilliseconds(ms));
+            clockB.Advance(TimeSpan.FromMilliseconds(ms));
+            actual.Root.RunFrame();
+            reference.Root.RunFrame();
+        }
+
+        // Advance to t=25ms: animation is moving (translateX(20px) != baseStyle 40px) -> TranslationSlot is active.
+        StepBoth(25);
+        Assert.NotEqual(0u, actual.El("tile").Render!.TranslationSlot);
+
+        // Advance to t=75ms (50%..100% plateau matching static translateX(40px)) and past completion (t=115ms):
+        // IsAnimatedSample flips true -> false while transform equals baseStyle; slot must be released cleanly.
+        StepBoth(50);
+        StepBoth(40);
+        Assert.Equal(0u, actual.El("tile").Render!.TranslationSlot);
+        using (var a = actual.Render())
+        using (var b = reference.Render())
+            Assert.True(a.ToRgbaUnpremultiplied().AsSpan().SequenceEqual(b.ToRgbaUnpremultiplied()));
+
+        // Follow-up sibling repaint must still match reference pixels identically.
+        sibA.Value = sibB.Value = true;
+        StepBoth(16);
+        using (var a2 = actual.Render())
+        using (var b2 = reference.Render())
+            Assert.True(a2.ToRgbaUnpremultiplied().AsSpan().SequenceEqual(b2.ToRgbaUnpremultiplied()));
+    }
 }

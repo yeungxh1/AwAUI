@@ -955,6 +955,11 @@ public sealed partial class RenderPipeline : FramePipeline
             // 只改了变换 / 不透明度 / 滤镜等合成属性：元素自己的录制单元仍然有效（见 RenderPipeline.Effects.cs）
             if (!OnCompositeOnlyChange(e, box, old, next)) e.MarkDirty(ElementDirtyFlags.Paint);
         }
+        else if (box.TranslationSlot != 0 && !IsTranslationLeaf(box))
+        {
+            // 过渡 / 动画结束回落到等值静态样式时 diff 为 None；必须触发重绘以替换外层缓存里的 PushVisualSlot 并释放槽位。
+            e.MarkDirty(ElementDirtyFlags.Paint);
+        }
     }
 
     /// <summary>文本节点没有自己的样式：与父元素共享计算样式，只在影响文本的部分变化时标脏。</summary>
