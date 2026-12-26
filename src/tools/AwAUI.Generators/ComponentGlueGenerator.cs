@@ -174,7 +174,7 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
         var needed = GlueMembers.PropsEqual | GlueMembers.AdoptProps;
         foreach (var p in props)
         {
-            if (p.IsInitOnly && !p.IgnoreInEquality)
+            if (p.IsInitOnly)
             {
                 needed |= GlueMembers.CanAdoptProps;
                 break;
@@ -229,8 +229,7 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
         {
             if (!IComponentSymbolContract.TryGetComponentProp(m, out var p, out bool isInitOnly)) continue;
             if (!names.Add(p.Name)) continue; // 重写的属性只处理一次
-            bool ignore = IComponentSymbolContract.HasPropIgnoreAttribute(p);
-            props.Add(new GlueProp(p.Name, p.Type.ToDisplayString(TypeFormat), isInitOnly, ignore));
+            props.Add(new GlueProp(p.Name, p.Type.ToDisplayString(TypeFormat), isInitOnly, IComponentSymbolContract.HasPropIgnoreAttribute(p)));
         }
     }
 

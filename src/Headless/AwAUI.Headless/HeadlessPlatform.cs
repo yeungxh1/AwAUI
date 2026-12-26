@@ -54,27 +54,26 @@ public sealed class HeadlessPlatform : PlatformBackend
     /// <summary>新窗口报告的滚动条样式偏好（见 <see cref="HeadlessWindow.ScrollbarStyle"/>）。</summary>
     public ScrollbarStyle DefaultScrollbarStyle { get; set; } = ScrollbarStyle.Overlay;
 
-    /// <summary>新窗口是否报告支持精密滚轮插值（见 <see cref="HeadlessWindow.SimulatedInterpolatePreciseWheel"/>）。</summary>
+    /// <summary>新窗口是否模拟触控板越界橡皮筋回弹（见 <see cref="HeadlessWindow.SimulatedTrackpadBounce"/>）。</summary>
+    public bool DefaultTrackpadBounce { get; set; }
+
+    /// <summary>新窗口是否模拟精确滚轮帧间插值（如 Win32 DirectManipulation，见 <see cref="HeadlessWindow.SimulatedInterpolatePreciseWheel"/>）。</summary>
     public bool DefaultInterpolatePreciseWheel { get; set; }
-
-    /// <summary>创建采用经典（占位沟槽）滚动条预设的无头平台，模拟 Windows 桌面滚动条布局行为。</summary>
-    public static HeadlessPlatform CreateClassic(double defaultScale = 1.0) => new()
-    {
-        DefaultScale = defaultScale,
-        DefaultScrollbarStyle = ScrollbarStyle.Classic,
-        DefaultInterpolatePreciseWheel = true,
-    };
-
-    /// <summary>使用经典（占位沟槽）滚动条预设创建一个无头窗口，便于在无头测试中复现 Windows 经典滚动条布局。</summary>
-    public HeadlessWindow CreateClassicWindow(WindowOptions? options = null)
-    {
-        var window = (HeadlessWindow)CreateWindow(options ?? new WindowOptions());
-        window.UseClassicScrollbars();
-        return window;
-    }
 
     /// <summary>新窗口的键盘布局（<see cref="HeadlessWindow.TypeKey"/> 用它求逻辑键与文本）。</summary>
     public HeadlessKeyboardLayout DefaultKeyboardLayout { get; set; } = HeadlessKeyboardLayout.UnitedStates;
+
+    /// <summary>
+    /// 创建采用 Windows 桌面 <see cref="ScrollbarStyle.Classic"/> 预设的无头平台，
+    /// 用于在无头测试中复现 Windows 经典滚动条槽（<c>scrollbar-width: auto</c> 12px / <c>thin</c> 8px）与 Win32 滚轮偏好。
+    /// </summary>
+    public static HeadlessPlatform CreateClassic(double scale = 1.0) => new()
+    {
+        DefaultScale = scale,
+        DefaultScrollbarStyle = ScrollbarStyle.Classic,
+        DefaultTrackpadBounce = true,
+        DefaultInterpolatePreciseWheel = true,
+    };
 
     /// <summary>内存中的剪贴板（所有窗口共享）。</summary>
     public override Clipboard Clipboard => _clipboard;
@@ -166,6 +165,21 @@ public sealed class HeadlessPlatform : PlatformBackend
     public override WindowImpl CreateWindow(WindowOptions options)
     {
         var w = new HeadlessWindow(this, options ?? new WindowOptions(), DefaultScale) { KeyboardLayout = DefaultKeyboardLayout };
+        _windows.Add(w);
+        return w;
+    }
+
+    /// <summary>按无头扩展选项创建窗口（可按窗口覆写滚动条样式、缩放比例、滚轮插值与键盘布局）。</summary>
+    public HeadlessWindow CreateWindow(HeadlessWindowOptions options)
+    {
+        if (options is null) throw new ArgumentNullException(nameof(options));
+        var w = new HeadlessWindow(this, options.Window ?? new WindowOptions(), options.Scale ?? DefaultScale)
+        {
+            KeyboardLayout = options.KeyboardLayout ?? DefaultKeyboardLayout,
+            ScrollbarStyle = options.ScrollbarStyle ?? DefaultScrollbarStyle,
+            SimulatedTrackpadBounce = options.TrackpadBounce ?? DefaultTrackpadBounce,
+            SimulatedInterpolatePreciseWheel = options.InterpolatePreciseWheel ?? DefaultInterpolatePreciseWheel,
+        };
         _windows.Add(w);
         return w;
     }
@@ -322,6 +336,7 @@ public sealed class HeadlessWindow : WindowImpl, IWindowChrome
         _surface = new HeadlessSurface(this);
         _textInput = new HeadlessTextInput(this);
         ScrollbarStyle = platform.DefaultScrollbarStyle;
+        SimulatedTrackpadBounce = platform.DefaultTrackpadBounce;
         SimulatedInterpolatePreciseWheel = platform.DefaultInterpolatePreciseWheel;
     }
 
@@ -464,10 +479,15 @@ public sealed class HeadlessWindow : WindowImpl, IWindowChrome
         return true;
     }
 
-    /// <summary>模拟平台是否支持触控板越界橡皮筋回弹（默认 false；设为 true 可测试 macOS 触控板回弹行为）。</summary>
+    /// <summary>模拟平台是否支持触控板越界橡皮筋回弹（默认 false；设为 true 可测试 macOS / Win32 触控板回弹行为）。</summary>
     public bool SimulatedTrackpadBounce { get; set; }
 
     public override bool SupportsTrackpadBounce => SimulatedTrackpadBounce;
+
+    /// <summary>模拟平台是否对低频精确滚轮样本做帧间插值（如 Win32 DirectManipulation）。</summary>
+    public bool SimulatedInterpolatePreciseWheel { get; set; }
+
+    public override bool InterpolatePreciseWheel => SimulatedInterpolatePreciseWheel;
 
     /// <summary>模态阻塞计数（由 <see cref="SetModalBlocked"/> 增减）。</summary>
     public int ModalBlockCount { get; private set; }
@@ -574,18 +594,6 @@ public sealed class HeadlessWindow : WindowImpl, IWindowChrome
     public ScrollbarStyle ScrollbarStyle { get; set; }
 
     public override ScrollbarStyle PreferredScrollbarStyle => ScrollbarStyle;
-
-    /// <summary>模拟平台是否对精密滚轮进行平滑插值（默认取 <see cref="HeadlessPlatform.DefaultInterpolatePreciseWheel"/>）。</summary>
-    public bool SimulatedInterpolatePreciseWheel { get; set; }
-
-    public override bool InterpolatePreciseWheel => SimulatedInterpolatePreciseWheel;
-
-    /// <summary>将窗口配置为经典（占位沟槽）滚动条预设（需在创建 <c>UIHost</c> 前调用），返回自身便于链式配置。</summary>
-    public HeadlessWindow UseClassicScrollbars()
-    {
-        ScrollbarStyle = ScrollbarStyle.Classic;
-        return this;
-    }
     public override double RenderScale => _scale;
     public string Title { get; private set; } = "";
     bool _isVisible;

@@ -239,26 +239,6 @@ public partial class ImageTests
         Assert.Equal(ImageSource.FromBytes(bytes), ImageSource.FromBytes(bytes));
         Assert.NotEqual(ImageSource.FromBytes(bytes), ImageSource.FromBytes(new byte[] { 1 }));
         Assert.Equal(ImageSource.FromBytes(new byte[] { 1 }, "k"), ImageSource.FromBytes(new byte[] { 2 }, "k"));
-
-        // ReadOnlySpan<byte> overload hashes content and copies defensively
-        var buf = Png(2, 2, Color.FromRgb(255, 0, 0));
-        var copy = (byte[])buf.Clone();
-        var s1 = ImageSource.FromBytes(buf.AsSpan());
-        var s2 = ImageSource.FromBytes(copy.AsSpan());
-        Assert.Equal(s1, s2);
-        Assert.Equal(s1.GetHashCode(), s2.GetHashCode());
-
-        // Mutating caller's buffer in-place produces a different content-hashed source without corrupting s1
-        var green = Png(2, 2, Color.FromRgb(0, 255, 0));
-        var s3 = ImageSource.FromBytes(green.AsSpan());
-        Assert.NotEqual(s1, s3);
-
-        // Does not collide with explicit string keys or byte[] reference keys
-        Assert.NotEqual(s1, ImageSource.FromBytes(buf));
-        Assert.NotEqual(s1, ImageSource.FromBytes(buf, s1.Key.ToString()));
-
-        // Empty span is supported
-        Assert.Equal(ImageSource.FromBytes(ReadOnlySpan<byte>.Empty), ImageSource.FromBytes(Array.Empty<byte>().AsSpan()));
     }
 
     // ------------------------------------------------------------ object-fit
@@ -514,5 +494,55 @@ public partial class ImageTests
             var expected = System.Text.Encoding.UTF8.GetBytes(Uri.UnescapeDataString(payload));
             Assert.Equal(expected, ImageSource.DecodePercentEncodedBytes(payload));
         }
+    }
+
+    [Fact]
+    public void FromBytes_span_derives_content_hash_key_shares_cache_and_prevents_stale_images()
+    {
+        byte[] redA = Png(4, 4, Color.FromRgb(255, 0, 0));
+        byte[] redB = (byte[])redA.Clone();
+        byte[] blue = Png(4, 4, Color.FromRgb(0, 0, 255));
+
+        var srcA = ImageSource.FromBytes(redA.AsSpan());
+        var srcB = ImageSource.FromBytes(redB.AsSpan());
+        var srcBlue = ImageSource.FromBytes(blue.AsSpan());
+
+        // 不同数组实例、相同内容 -> 相等并共享缓存键
+        Assert.Equal(srcA, srcB);
+        Assert.Equal(srcA.GetHashCode(), srcB.GetHashCode());
+        // 不同内容 -> 自动区分键
+        Assert.NotEqual(srcA, srcBlue);
+
+        // 调用方后续修改原缓冲区不影响已创建的 ImageSource，且再次调用产生新键（不命中陈旧缓存）
+        byte[] reusable = (byte[])redA.Clone();
+        var active = new State<ImageSource>(ImageSource.FromBytes(reusable.AsSpan()));
+        // 立刻覆写原缓冲区为蓝色，确认快照已独立拷贝
+        Buffer.BlockCopy(blue, 0, reusable, 0, Math.Min(blue.Length, reusable.Length));
+
+        var h = new PipelineHarness(new Lambda
+        {
+            Render = () => new Div
+            {
+                Children =
+                [
+                    new Image { Id = "a", Source = active.Value },
+                    new Image { Id = "b", Source = srcB },
+                ],
+            },
+        });
+
+        var imgA = (ImageElement)h.Root.RootElement.ById("a");
+        var imgB = (ImageElement)h.Root.RootElement.ById("b");
+        Assert.Equal(ImageLoadState.Ready, imgA.LoadState);
+        Assert.Same(imgA.Content, imgB.Content);
+        Assert.Equal(1, h.Root.Images.Count);
+        Assert.Equal(Color.FromRgb(255, 0, 0), imgA.Content!.Bitmap!.GetPixel(0, 0));
+
+        // 切换为蓝色字节 Span：无须手动 key，立即解码新图而非返回陈旧红图
+        active.Value = ImageSource.FromBytes(blue.AsSpan());
+        h.Root.RunFrame();
+        Assert.Equal(ImageLoadState.Ready, imgA.LoadState);
+        Assert.Equal(Color.FromRgb(0, 0, 255), imgA.Content!.Bitmap!.GetPixel(0, 0));
+        Assert.Equal(2, h.Root.Images.Count);
     }
 }

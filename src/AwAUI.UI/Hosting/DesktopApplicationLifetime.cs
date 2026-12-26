@@ -54,9 +54,6 @@ public sealed class DesktopApplicationLifetime : ApplicationLifetime, IWindowHos
         }
     }
 
-    /// <summary>是否在主 UI 线程与独立窗口 UI 线程安装 <see cref="AwAUI.Threading.AwAUISynchronizationContext"/>（默认 false）。</summary>
-    public bool UseSynchronizationContext { get; set; }
-
     /// <summary>主窗口；由 <see cref="Application.OnFrameworkInitializationCompleted"/> 设置。</summary>
     public Window? MainWindow { get; set; }
 
@@ -240,7 +237,6 @@ public sealed class DesktopApplicationLifetime : ApplicationLifetime, IWindowHos
         bool ownsRenderer = false;
         UIHost? host = null;
         IndependentWindowHandle? handle = null;
-        IDisposable? syncContextScope = null;
         int threadId = Environment.CurrentManagedThreadId;
         bool hostClosed = false;
 
@@ -255,8 +251,6 @@ public sealed class DesktopApplicationLifetime : ApplicationLifetime, IWindowHos
             threadPlatform = IndependentPlatformFactory!()
                 ?? throw new InvalidOperationException("IndependentPlatformFactory returned null.");
             threadPlatform.ExitOnLastWindowClose = true;
-            if (UseSynchronizationContext)
-                syncContextScope = AwAUI.Threading.AwAUISynchronizationContext.Install(threadPlatform.Dispatcher);
 
             if (IndependentRendererFactory is { } rendererFactory)
             {
@@ -354,7 +348,6 @@ public sealed class DesktopApplicationLifetime : ApplicationLifetime, IWindowHos
             {
                 try { disposablePlatform.Dispose(); } catch { }
             }
-            try { syncContextScope?.Dispose(); } catch { }
             Reactive.CurrentThreadDispatcher = null;
             if (handle is not null)
             {
@@ -508,41 +501,22 @@ public sealed class DesktopApplicationLifetime : ApplicationLifetime, IWindowHos
         _started = true;
         _platform.ExitOnLastWindowClose = _shutdownMode != ShutdownMode.OnExplicitShutdown;
 
-        IDisposable? syncContextScope = UseSynchronizationContext
-            && SynchronizationContext.Current is not AwAUI.Threading.AwAUISynchronizationContext existingSync
-            ? AwAUI.Threading.AwAUISynchronizationContext.Install(_platform.Dispatcher)
-            : null;
-        if (UseSynchronizationContext
-            && syncContextScope is null
-            && SynchronizationContext.Current is AwAUI.Threading.AwAUISynchronizationContext currentSync
-            && !ReferenceEquals(currentSync.Dispatcher, _platform.Dispatcher))
+        RaiseStartup(new StartupEventArgs(Args));
+
+        if (!_exitRequested)
         {
-            syncContextScope = AwAUI.Threading.AwAUISynchronizationContext.Install(_platform.Dispatcher);
+            if (MainWindow is { } main)
+                main.Show();
+            else if (_windows.Count == 0 && ShutdownMode != ShutdownMode.OnExplicitShutdown)
+                _exitRequested = true; // 没有主窗口也没有已显示的窗口：没有可运行的东西
         }
 
-        try
-        {
-            RaiseStartup(new StartupEventArgs(Args));
+        if (!_exitRequested) _platform.Run();
 
-            if (!_exitRequested)
-            {
-                if (MainWindow is { } main)
-                    main.Show();
-                else if (_windows.Count == 0 && ShutdownMode != ShutdownMode.OnExplicitShutdown)
-                    _exitRequested = true; // 没有主窗口也没有已显示的窗口：没有可运行的东西
-            }
-
-            if (!_exitRequested) _platform.Run();
-
-            var exit = new ExitEventArgs(_exitCode);
-            RaiseExit(exit);
-            _exitCode = exit.ExitCode;
-            return _exitCode;
-        }
-        finally
-        {
-            syncContextScope?.Dispose();
-        }
+        var exit = new ExitEventArgs(_exitCode);
+        RaiseExit(exit);
+        _exitCode = exit.ExitCode;
+        return _exitCode;
     }
 
     bool DoShutdown(int exitCode, bool force)

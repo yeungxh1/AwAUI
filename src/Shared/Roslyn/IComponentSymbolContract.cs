@@ -25,35 +25,6 @@ internal interface IComponentSymbolContract
     public const string AlwaysRebuildAttributeMetadataName = "AwAUI.UI.AlwaysRebuildAttribute";
     public const string PropIgnoreAttributeMetadataName = "AwAUI.UI.PropIgnoreAttribute";
 
-    /// <summary>类型（或其基类）是否带有 <c>[AlwaysRebuild]</c> 特性。</summary>
-    public static bool HasAlwaysRebuildAttribute(INamedTypeSymbol type)
-    {
-        for (var t = type; t is not null; t = t.BaseType)
-        {
-            foreach (var attr in t.GetAttributes())
-            {
-                var cls = attr.AttributeClass;
-                if (cls is null || cls.Name != "AlwaysRebuildAttribute") continue;
-                string? ns = cls.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() : null;
-                if (ns == "AwAUI.UI") return true;
-            }
-        }
-        return false;
-    }
-
-    /// <summary>属性是否带有 <c>[PropIgnore]</c> 特性。</summary>
-    public static bool HasPropIgnoreAttribute(ISymbol member)
-    {
-        foreach (var attr in member.GetAttributes())
-        {
-            var cls = attr.AttributeClass;
-            if (cls is null || cls.Name != "PropIgnoreAttribute") continue;
-            string? ns = cls.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() : null;
-            if (ns == "AwAUI.UI") return true;
-        }
-        return false;
-    }
-
     /// <summary>成员是否带有 <c>[State]</c>、<c>[Motion]</c> 或 <c>[Computed]</c> 响应式特性（design/39 D86）。</summary>
     public static bool HasReactiveAttribute(ISymbol member)
     {
@@ -75,6 +46,32 @@ internal interface IComponentSymbolContract
         {
             var cls = attr.AttributeClass;
             if (cls is null || cls.Name != "InjectAttribute") continue;
+            string? ns = cls.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() : null;
+            if (ns == "AwAUI.UI") return true;
+        }
+        return false;
+    }
+
+    /// <summary>组件类型是否带有 <c>[AlwaysRebuild]</c> 特性（Issue #237）。</summary>
+    public static bool HasAlwaysRebuildAttribute(ISymbol symbol)
+    {
+        foreach (var attr in symbol.GetAttributes())
+        {
+            var cls = attr.AttributeClass;
+            if (cls is null || cls.Name != "AlwaysRebuildAttribute") continue;
+            string? ns = cls.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() : null;
+            if (ns == "AwAUI.UI") return true;
+        }
+        return false;
+    }
+
+    /// <summary>成员是否带有 <c>[PropIgnore]</c> 特性（Issue #237）。</summary>
+    public static bool HasPropIgnoreAttribute(ISymbol member)
+    {
+        foreach (var attr in member.GetAttributes())
+        {
+            var cls = attr.AttributeClass;
+            if (cls is null || cls.Name != "PropIgnoreAttribute") continue;
             string? ns = cls.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() : null;
             if (ns == "AwAUI.UI") return true;
         }

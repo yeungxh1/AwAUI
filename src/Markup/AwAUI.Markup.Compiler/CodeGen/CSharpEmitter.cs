@@ -722,8 +722,8 @@ public static class CSharpEmitter
             var props = new List<GlueProp>(info.Props.Count);
             foreach (var p in info.Props)
             {
-                props.Add(new GlueProp(p.Name, p.TypeName, p.IsInitOnly, p.IgnoreInEquality));
-                if (p.IsInitOnly && !p.IgnoreInEquality) needed |= GlueMembers.CanAdoptProps;
+                props.Add(new GlueProp(p.Name, p.TypeName, p.IsInitOnly, p.IgnoreInEquals));
+                if (p.IsInitOnly) needed |= GlueMembers.CanAdoptProps;
             }
             var declared = GlueMembers.None;
             if (info.DeclaresPropsEqual) declared |= GlueMembers.PropsEqual;

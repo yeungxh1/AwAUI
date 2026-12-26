@@ -254,6 +254,7 @@ internal static class ComponentResolver
 
         var props = new List<ComponentPropDeclaration>();
         var names = new HashSet<string>(StringComparer.Ordinal);
+        bool alwaysRebuild = AwAUI.CodeGen.IComponentSymbolContract.HasAlwaysRebuildAttribute(symbol);
         AddProps(symbol, props, names);
         bool baseHasGlue = false;
         for (var b = symbol.BaseType; b is not null && !SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, known.Component); b = b.BaseType)
@@ -263,6 +264,7 @@ internal static class ComponentResolver
                 baseHasGlue = true;
                 break;
             }
+            if (AwAUI.CodeGen.IComponentSymbolContract.HasAlwaysRebuildAttribute(b)) alwaysRebuild = true;
             AddProps(b, props, names);
         }
         var declared = DeclaredGlue(symbol);
@@ -287,7 +289,6 @@ internal static class ComponentResolver
             }
         }
 
-        bool alwaysRebuild = AwAUI.CodeGen.IComponentSymbolContract.HasAlwaysRebuildAttribute(symbol);
         return new ComponentClassInfo(props, baseHasGlue,
             (declared & 1) != 0, (declared & 2) != 0, (declared & 4) != 0, stateTargets, ReactiveMembers(symbol, known), alwaysRebuild);
     }
@@ -326,8 +327,7 @@ internal static class ComponentResolver
         {
             if (!AwAUI.CodeGen.IComponentSymbolContract.TryGetComponentProp(m, out var p, out bool isInitOnly)) continue;
             if (!names.Add(p.Name)) continue;
-            bool ignore = AwAUI.CodeGen.IComponentSymbolContract.HasPropIgnoreAttribute(p);
-            props.Add(new ComponentPropDeclaration(p.Name, p.Type.ToDisplayString(TypeFormat), isInitOnly, ignore));
+            props.Add(new ComponentPropDeclaration(p.Name, p.Type.ToDisplayString(TypeFormat), isInitOnly, AwAUI.CodeGen.IComponentSymbolContract.HasPropIgnoreAttribute(p)));
         }
     }
 

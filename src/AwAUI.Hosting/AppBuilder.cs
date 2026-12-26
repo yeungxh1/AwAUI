@@ -48,20 +48,6 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
     /// <summary>派生类型的自身引用，用于链式返回。</summary>
     protected TSelf Self => (TSelf)this;
 
-    /// <summary>是否请求在 UI 线程安装 <see cref="AwAUI.Threading.AwAUISynchronizationContext"/>（默认 false，按需开启）。</summary>
-    protected bool IsSynchronizationContextEnabled => _useSynchronizationContext;
-
-    /// <summary>
-    /// 可选启用 UI 线程的 <see cref="AwAUI.Threading.AwAUISynchronizationContext"/>，使事件处理器和 ViewModel 中的
-    /// <c>await</c> 续延默认回到 UI 线程执行。默认关闭，显式调用后生效。
-    /// </summary>
-    public TSelf UseSynchronizationContext(bool enabled = true)
-    {
-        ThrowIfDisposed();
-        _useSynchronizationContext = enabled;
-        return Self;
-    }
-
     /// <summary>构建器是否已经释放（运行结束后自动释放）。</summary>
     protected bool IsDisposed => _disposed;
 
@@ -317,6 +303,17 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
     }
 
     /// <summary>
+    /// 按需为每个窗口宿主的 UI 线程启用 <see cref="AwAUI.Threading.DispatcherSynchronizationContext"/>（默认关闭，opt-in）。
+    /// 启用后，事件处理器与生命周期回调中的 <c>async</c>/<c>await</c> 续延会自动恢复到对应的 UI 线程；宿主销毁时自动恢复原上下文。
+    /// </summary>
+    public TSelf UseSynchronizationContext(bool enable = true)
+    {
+        ThrowIfDisposed();
+        _useSynchronizationContext = enable;
+        return Self;
+    }
+
+    /// <summary>
     /// 为主窗口 / 主视图启用 DevTools Agent（F12 拾取元素；可按需在 WebSocket 上监听）。不带面板，面板见 <c>AwAUI.DevTools</c> 包的 <c>UseDevToolsPanel()</c>。
     /// 可多次调用（与 <see cref="UseRemoteDevTools"/> 一起），选项回调按调用顺序作用在同一份 <see cref="UIDevToolsOptions"/> 上。
     /// <c>AwAUI.Diagnostics.Enabled</c> 特性开关关闭时自动跳过以便 NativeAOT 裁剪。
@@ -456,6 +453,8 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
         if (context is null) throw new ArgumentNullException(nameof(context));
         if (_tableLayout) host.Pipeline.TableLayoutEnabled = true;
         if (_inlineFormatting) host.Pipeline.InlineFormattingEnabled = true;
+        if (_useSynchronizationContext && host.Dispatcher is { } dispatcher && dispatcher.CheckAccess())
+            host.EnableSynchronizationContext();
         ApplyDefaultTheme(host);
         if (primary) _devToolsConfigure?.Invoke(host);
         _configureHost?.Invoke(host);
@@ -534,7 +533,6 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
         PrepareApplication(application);
         var lifetime = new SingleViewApplicationLifetime(window, platform, renderer, textEngine)
         {
-            UseSynchronizationContext = _useSynchronizationContext,
             HostConfiguring = host => ConfigureHostBeforeMount(host, context, primary: true),
             HostConfigured = host => _configureMountedHost?.Invoke(host, context),
         };

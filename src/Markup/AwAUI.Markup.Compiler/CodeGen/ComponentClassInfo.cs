@@ -6,12 +6,12 @@ namespace AwAUI.Markup.Compiler.CodeGen;
 /// <summary>组件的一个 Prop 声明（用于生成 Props 胶水）。值相等。</summary>
 public sealed class ComponentPropDeclaration : IEquatable<ComponentPropDeclaration>
 {
-    public ComponentPropDeclaration(string name, string typeName, bool isInitOnly = false, bool ignoreInEquality = false)
+    public ComponentPropDeclaration(string name, string typeName, bool isInitOnly = false, bool ignoreInEquals = false)
     {
         Name = name ?? throw new ArgumentNullException(nameof(name));
         TypeName = typeName ?? throw new ArgumentNullException(nameof(typeName));
         IsInitOnly = isInitOnly;
-        IgnoreInEquality = ignoreInEquality;
+        IgnoreInEquals = ignoreInEquals;
     }
 
     /// <summary>属性名（不含 <c>@</c> 转义）。</summary>
@@ -23,17 +23,15 @@ public sealed class ComponentPropDeclaration : IEquatable<ComponentPropDeclarati
     /// <summary>只有 <c>init</c> 访问器：实例上无法更新，变化时组件重新挂载。</summary>
     public bool IsInitOnly { get; }
 
-    /// <summary>带有 <c>[PropIgnore]</c>：在 <c>PropsEqual</c>（以及 <c>CanAdoptProps</c>）中跳过比较。</summary>
-    public bool IgnoreInEquality { get; }
+    /// <summary>标记了 <c>[PropIgnore]</c>：在生成的 <c>PropsEqual</c> 中忽略比较，但 <c>AdoptProps</c> 仍照常拷贝。</summary>
+    public bool IgnoreInEquals { get; }
 
     public bool Equals(ComponentPropDeclaration? other) =>
-        other is not null && Name == other.Name && TypeName == other.TypeName
-        && IsInitOnly == other.IsInitOnly && IgnoreInEquality == other.IgnoreInEquality;
+        other is not null && Name == other.Name && TypeName == other.TypeName && IsInitOnly == other.IsInitOnly && IgnoreInEquals == other.IgnoreInEquals;
 
     public override bool Equals(object? obj) => Equals(obj as ComponentPropDeclaration);
 
-    public override int GetHashCode() =>
-        ((Name.GetHashCode() * 31 + TypeName.GetHashCode()) * 31 + (IsInitOnly ? 1 : 0)) * 31 + (IgnoreInEquality ? 1 : 0);
+    public override int GetHashCode() => ((Name.GetHashCode() * 31 + TypeName.GetHashCode()) * 31 + (IsInitOnly ? 1 : 0)) * 31 + (IgnoreInEquals ? 1 : 0);
 
     public override string ToString() => TypeName + " " + Name + (IsInitOnly ? " { init; }" : "");
 }
@@ -64,9 +62,6 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
         AlwaysRebuild = alwaysRebuild;
     }
 
-    /// <summary>类（或其基类）带有 <c>[AlwaysRebuild]</c> 特性。</summary>
-    public bool AlwaysRebuild { get; }
-
     /// <summary>
     /// 类型为 <c>State&lt;T&gt;</c> / <c>Computed&lt;T&gt;</c> 的实例成员（简单名）：只通过 <c>成员.Value</c> 读取它们的
     /// <c>class</c> / <c>style</c> / <c>&lt;text&gt;</c> 内容表达式生成为细粒度直绑（见 <see cref="CSharpEmitOptions.DirectBindings"/>）。
@@ -85,6 +80,9 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
     public bool DeclaresAdoptProps { get; }
 
     public bool DeclaresCanAdoptProps { get; }
+
+    /// <summary>组件类标记了 <c>[AlwaysRebuild]</c>：生成的 <c>PropsEqual</c> 始终返回 <c>false</c>。</summary>
+    public bool AlwaysRebuild { get; }
 
     /// <summary>
     /// <c>@bind</c> / <c>@bind-X</c> 的目标表达式中类型为 <c>State&lt;T&gt;</c> 的那些（去掉首尾空白后的原文）：
@@ -111,5 +109,5 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
 
     public override bool Equals(object? obj) => Equals(obj as ComponentClassInfo);
 
-    public override int GetHashCode() => (Props.Count * 31 + StateBindTargets.Count) * 31 + ReactiveMembers.Count;
+    public override int GetHashCode() => ((Props.Count * 31 + StateBindTargets.Count) * 31 + ReactiveMembers.Count) * 31 + (AlwaysRebuild ? 1 : 0);
 }

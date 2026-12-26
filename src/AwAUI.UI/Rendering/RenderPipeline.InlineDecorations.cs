@@ -473,7 +473,8 @@ public sealed partial class RenderPipeline
         float grow = 0;
         if (!s.BoxShadow.IsNone)
             foreach (var sh in s.BoxShadow.Shadows)
-                if (!sh.Inset) grow = Math.Max(grow, Math.Abs(sh.OffsetX) + Math.Abs(sh.OffsetY) + BoxShadowBlurOutset(sh.Blur, _scale) + Math.Max(0, sh.Spread));
+                if (!sh.Inset && !s.ResolveColor(sh.Color).IsTransparent)
+                    grow = Math.Max(grow, BoxShadowReach(in sh, _scale));
         return !(grow >= 0) || float.IsInfinity(grow) ? 1e6f : grow;
     }
 

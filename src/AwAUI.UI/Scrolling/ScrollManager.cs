@@ -1178,12 +1178,13 @@ internal sealed class ScrollManager
                 c.StartScrollTo(target.X, target.Y, ScrollCss.DefaultAnimation(c), r.Task ?? new TaskCompletionSource<bool>());
                 continue;
             }
-            // 焦点揭示：从内到外，仅滚动用户可滚轴（overflow: auto / scroll），避免触发 overflow: hidden 容器的意外偏移
+            // 焦点揭示：从内到外，每层用最小的滚动量，立即生效；仅滚动用户可滚动轴（overflow: auto / scroll），
+            // 不滚动 overflow: hidden / clip 等非用户可滚动轴（例如表格单元格或裁剪卡片），避免触发用户无法滚回的意外偏移。
             var rect = ScrollCss.WithScrollMargin(el, el.BoundingRect);
             for (var e = el.Parent; e is not null; e = e.Parent)
             {
-                if ((RenderPipeline.ScrollAxes(e) & (RenderPipeline.UserScrollX | RenderPipeline.UserScrollY)) == 0
-                    || e.Render is not { HasBox: true }) continue;
+                int axes = RenderPipeline.ScrollAxes(e);
+                if ((axes & (RenderPipeline.UserScrollX | RenderPipeline.UserScrollY)) == 0 || e.Render is not { HasBox: true }) continue;
                 var sc = e.ScrollController;
                 if (!sc._hasMetrics) continue;
                 var t = TargetFor(sc, e, rect, ScrollAlignment.Nearest, respectSafeArea: true, userScrollOnly: true);
