@@ -466,7 +466,9 @@ public partial class GeneratorTests
             """), Normalize(clockCode));
 
         var derivedCode = Assert.Single(gen, g => g.Contains("partial class DerivedAlways"));
-        Assert.Contains("return false;", derivedCode);
+        // 普通 PropsEqual 的空值检查也含 "return false;"，须断言 [AlwaysRebuild] 专有标记
+        Assert.Contains("标记了 [AlwaysRebuild]", derivedCode);
+        Assert.DoesNotContain("EqualityComparer", derivedCode);
         Assert.Contains("this.Title = __o.Title;", derivedCode);
         Assert.Contains("this.Tick = __o.Tick;", derivedCode);
     }
