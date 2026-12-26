@@ -236,4 +236,44 @@ public class GeneratorKeyDiagnosticTests
             """));
         Assert.Empty(diagnostics);
     }
+
+    [Fact]
+    public void Child_component_inside_keyed_wrapper_in_loop_does_not_warn()
+    {
+        var diagnostics = Run(Wrap("""
+                    foreach (var id in new[] { 1, 2 })
+                        items.Add(new Div { Key = id, Children = [new Row { Id = id }] });
+            """));
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
+    public void Nested_select_inside_keyed_outer_loop_still_warns()
+    {
+        var body = Wrap("""
+                    foreach (var groupId in new[] { 1, 2 })
+                    {
+                        var children = new[] { 10, 20 }.Select(id => new Row { Id = id }).ToArray();
+                        var group = new Div { Key = groupId };
+                        foreach (var c in children) group.Children.Add(c);
+                        items.Add(group);
+                    }
+            """);
+        var source = Usings + Row + body;
+        AssertOneAt(Run(body), source, "new Row");
+    }
+
+    [Fact]
+    public void Callback_lambda_inside_loop_does_not_warn()
+    {
+        var diagnostics = Run(Wrap("""
+                    foreach (var id in new[] { 1, 2 })
+                    {
+                        Func<Node> factory = () => new Row { Id = id };
+                        items.Add(new Div { Key = id });
+                        _ = factory;
+                    }
+            """));
+        Assert.Empty(diagnostics);
+    }
 }

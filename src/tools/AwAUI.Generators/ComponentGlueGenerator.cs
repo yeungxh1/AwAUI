@@ -73,10 +73,10 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
 
         context.RegisterSourceOutput(results, static (spc, r) => Produce(spc, r));
 
-        // AW1004：只检查组件实例的构造（普通 Node 不要求 Key）
+        // AW1004：只检查组件实例的构造（普通 Node 不要求 Key）；纯语法预筛掉非动态列表 / 已有 Key / 外层已有 Key 的构造，避免对全库所有 new 触发语义查询
         var keyResults = context.SyntaxProvider
             .CreateSyntaxProvider(
-                static (node, _) => node is ObjectCreationExpressionSyntax,
+                static (node, _) => node is ObjectCreationExpressionSyntax creation && IsDynamicKeyCandidate(creation),
                 static (ctx, ct) => AnalyzeDynamicKey((ObjectCreationExpressionSyntax)ctx.Node, ctx.SemanticModel, ct))
             .Where(static d => d is not null);
 
@@ -277,18 +277,30 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
 
     // ------------------------------------------------------------ AW1004
 
-    /// <summary>AW1004 的保守判定：只处理循环体或 Select/SelectMany lambda 内、确实作为列表项收集的组件构造。</summary>
-    internal static DiagnosticInfo? AnalyzeDynamicKey(ObjectCreationExpressionSyntax creation, SemanticModel model, CancellationToken ct)
+    /// <summary>纯语法快速预筛：排除不在动态列表/Select 内、已设置 Key、或处于同一迭代已带 Key 的外层元素内部的构造。</summary>
+    internal static bool IsDynamicKeyCandidate(ObjectCreationExpressionSyntax creation)
     {
-        var kind = DynamicKind(creation);
-        if (kind == Dynamism.None) return null;
+        var kind = DynamicKind(creation, out var dynamicOwner);
+        if (kind == Dynamism.None || dynamicOwner is null) return false;
         bool projected = kind == Dynamism.Projection;
 
         // 循环体中的单次构造不算列表：只有作为数组/集合元素、Add/AddRange 实参或迭代器产出时才报告。
         // Select/SelectMany 的 lambda 本身就在投影序列，元素会被收集。
-        if (!projected && !IsCollectedAsItem(creation)) return null;
+        if (!projected && !IsCollectedAsItem(creation)) return false;
 
-        if (HasKey(creation)) return null;
+        if (HasKey(creation)) return false;
+
+        // 同一循环 / Select 迭代内，如果外层包装元素已经设置了 Key（例如 new Div { Key = item.Id, Children = [new Button()] }），
+        // 内部固定位置的子组件由外层 Key 维持身份，无需重复设置 Key。
+        if (HasKeyedAncestorWithin(creation, dynamicOwner)) return false;
+
+        return true;
+    }
+
+    /// <summary>AW1004 的保守判定：只处理循环体或 Select/SelectMany lambda 内、确实作为列表项收集的组件构造。</summary>
+    internal static DiagnosticInfo? AnalyzeDynamicKey(ObjectCreationExpressionSyntax creation, SemanticModel model, CancellationToken ct)
+    {
+        if (!IsDynamicKeyCandidate(creation)) return null;
 
         if (model.GetTypeInfo(creation, ct).Type is not INamedTypeSymbol type) return null;
         if (type.TypeKind == TypeKind.Error) return null;
@@ -303,21 +315,70 @@ public sealed class ComponentGlueGenerator : IIncrementalGenerator
 
     enum Dynamism { None, Loop, Projection }
 
-    static Dynamism DynamicKind(SyntaxNode node)
+    static Dynamism DynamicKind(SyntaxNode node, out SyntaxNode? owner)
     {
         for (var p = node.Parent; p is not null; p = p.Parent)
         {
-            if (p is ForEachStatementSyntax forEach && forEach.Statement.Span.Contains(node.Span)) return Dynamism.Loop;
+            if (p is ForEachStatementSyntax forEach && forEach.Statement.Span.Contains(node.Span))
+            {
+                owner = forEach;
+                return Dynamism.Loop;
+            }
             // 计数循环（for (int i = ...; ...)）生成的是位置稳定的列表，不要求 Key，避免对框架/示例里
             // 按索引生成的月份、年份等固定列表误报。
             if (p is ForStatementSyntax forStatement && forStatement.Statement.Span.Contains(node.Span) && !IsCountedLoop(forStatement))
+            {
+                owner = forStatement;
                 return Dynamism.Loop;
-            if (p is WhileStatementSyntax whileStatement && whileStatement.Statement.Span.Contains(node.Span)) return Dynamism.Loop;
-            if (p is DoStatementSyntax doStatement && doStatement.Statement.Span.Contains(node.Span)) return Dynamism.Loop;
-            if (p is SimpleLambdaExpressionSyntax simple && IsProjectionLambda(simple)) return Dynamism.Projection;
-            if (p is ParenthesizedLambdaExpressionSyntax parenthesized && IsProjectionLambda(parenthesized)) return Dynamism.Projection;
+            }
+            if (p is WhileStatementSyntax whileStatement && whileStatement.Statement.Span.Contains(node.Span))
+            {
+                owner = whileStatement;
+                return Dynamism.Loop;
+            }
+            if (p is DoStatementSyntax doStatement && doStatement.Statement.Span.Contains(node.Span))
+            {
+                owner = doStatement;
+                return Dynamism.Loop;
+            }
+            if (p is SimpleLambdaExpressionSyntax simple)
+            {
+                if (IsProjectionLambda(simple))
+                {
+                    owner = simple;
+                    return Dynamism.Projection;
+                }
+                owner = null;
+                return Dynamism.None;
+            }
+            if (p is ParenthesizedLambdaExpressionSyntax parenthesized)
+            {
+                if (IsProjectionLambda(parenthesized))
+                {
+                    owner = parenthesized;
+                    return Dynamism.Projection;
+                }
+                owner = null;
+                return Dynamism.None;
+            }
+            if (p is AnonymousMethodExpressionSyntax or LocalFunctionStatementSyntax or MemberDeclarationSyntax)
+            {
+                owner = null;
+                return Dynamism.None;
+            }
         }
+        owner = null;
         return Dynamism.None;
+    }
+
+    static bool HasKeyedAncestorWithin(ObjectCreationExpressionSyntax creation, SyntaxNode dynamicOwner)
+    {
+        for (var p = creation.Parent; p is not null && !ReferenceEquals(p, dynamicOwner); p = p.Parent)
+        {
+            if (p is ObjectCreationExpressionSyntax ancestor && HasKey(ancestor))
+                return true;
+        }
+        return false;
     }
 
     static bool IsInsideComponentType(SyntaxNode node, SemanticModel model, CancellationToken ct)
