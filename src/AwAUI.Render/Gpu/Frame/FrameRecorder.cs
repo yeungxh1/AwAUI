@@ -3285,10 +3285,10 @@ internal sealed partial class FrameRecorder
         var jobs = _pendingPaths;
         long extraWork = 0;
         int dashDegraded = 0;
-        Parallel.For(
-            0, count,
+        StaSafeParallel.For(
+            count,
             () => s_pathWorkers.TryTake(out var w) ? w : new PathRasterWorker(),
-            (i, _, worker) =>
+            (i, worker) =>
             {
                 worker.Rasterizer.Work = 0;
                 var job = jobs[i];

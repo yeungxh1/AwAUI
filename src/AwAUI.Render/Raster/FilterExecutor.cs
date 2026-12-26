@@ -291,7 +291,7 @@ internal sealed unsafe class FilterExecutor
         int stripes = (long)width * rows >= 65536 && rows >= 8 ? EffectiveStripes(rows / 4) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes, s =>
+            StaSafeParallel.For(stripes, s =>
             {
                 int a = s * rows / stripes;
                 int b = (s + 1) * rows / stripes;
@@ -501,7 +501,7 @@ internal sealed unsafe class FilterExecutor
         int stripes = (long)outW * outH >= 32768 && outH >= 8 ? EffectiveStripes(outH / 4) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
+            StaSafeParallel.For(stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
         }
         else
         {
@@ -582,7 +582,7 @@ internal sealed unsafe class FilterExecutor
         int stripes = (long)outW * outH * kk >= 65536 && outH >= 4 ? EffectiveStripes(outH) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
+            StaSafeParallel.For(stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
         }
         else
         {
@@ -667,14 +667,14 @@ internal sealed unsafe class FilterExecutor
         int stripes = (long)outW * outH * (2 * radius + 1) >= 65536 && outH >= 8 ? EffectiveStripes(outH / 4) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes,
+            StaSafeParallel.For(stripes,
                 () =>
                 {
                     if (!_blurXPool.TryTake(out var localRow) || localRow.Length < span)
                         localRow = new Vector4[Math.Max(span, 256)];
                     return localRow;
                 },
-                (s, _, localRow) =>
+                (s, localRow) =>
                 {
                     ProcessRows(s * outH / stripes, (s + 1) * outH / stripes, localRow);
                     return localRow;
@@ -749,14 +749,14 @@ internal sealed unsafe class FilterExecutor
         int stripes = (long)width * height * window >= 65536 && height >= 8 ? EffectiveStripes(height / 4) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes,
+            StaSafeParallel.For(stripes,
                 () =>
                 {
                     if (!_blurYPool.TryTake(out var sc)) sc = new BlurYScratch();
                     sc.Ensure(window, radius, width);
                     return sc;
                 },
-                (s, _, sc) =>
+                (s, sc) =>
                 {
                     ProcessStripe(s * height / stripes, (s + 1) * height / stripes, sc.Rows, sc.MinusRows, sc.PlusRows);
                     return sc;
@@ -845,7 +845,7 @@ internal sealed unsafe class FilterExecutor
         int stripes = (long)outW * outH >= 32768 && outH >= 8 ? EffectiveStripes(outH / 4) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
+            StaSafeParallel.For(stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
         }
         else
         {
@@ -878,7 +878,7 @@ internal sealed unsafe class FilterExecutor
         int stripes = (long)outW * outH >= 32768 && outH >= 8 ? EffectiveStripes(outH / 4) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes,
+            StaSafeParallel.For(stripes,
                 () =>
                 {
                     if (!_dropShadowPool.TryTake(out var sc)) sc = new DropShadowScratch();
@@ -886,7 +886,7 @@ internal sealed unsafe class FilterExecutor
                     Ensure(ref sc.S, outW);
                     return sc;
                 },
-                (st, _, sc) =>
+                (st, sc) =>
                 {
                     ProcessRows(st * outH / stripes, (st + 1) * outH / stripes, sc.A, sc.S);
                     return sc;
@@ -1017,7 +1017,7 @@ internal sealed unsafe class FilterExecutor
         int stripes = pixelCount - (long)flat.Width * flat.Height >= 16384 && outH >= 8 ? EffectiveStripes(outH / 4) : 1;
         if (stripes > 1)
         {
-            Parallel.For(0, stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
+            StaSafeParallel.For(stripes, s => ProcessRows(s * outH / stripes, (s + 1) * outH / stripes));
         }
         else
         {

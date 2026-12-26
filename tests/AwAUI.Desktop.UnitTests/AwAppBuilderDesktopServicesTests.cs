@@ -8,6 +8,7 @@ using AwAUI.UI;
 namespace AwAUI.Desktop.UnitTests;
 
 /// <summary>AwAppBuilder 的单实例与外部激活装配（design/59，D94）。</summary>
+[Collection(nameof(RunRootCollection))]
 public class AwAppBuilderDesktopServicesTests
 {
     sealed class ProbeApplication(PlatformBackend platform) : Application

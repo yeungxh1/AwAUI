@@ -15,6 +15,7 @@ namespace AwAUI.Desktop.UnitTests;
 /// AwAppBuilder 的零配置默认值：不写 Use* 调用时，主题与渲染后端按约定装配。
 /// <see cref="AppTheme"/> 是进程级状态，所以这些用例放在同一个测试类里顺序执行，并在结束时恢复。
 /// </summary>
+[Collection(nameof(RunRootCollection))]
 public class AwAppBuilderDefaultsTests
 {
     const string FluentOptIn = "data-aw-fluent";

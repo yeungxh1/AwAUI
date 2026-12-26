@@ -41,6 +41,10 @@ public sealed unsafe class Win32Platform : PlatformBackend, IDisposable
     readonly Dictionary<IntPtr, Win32Window> _windowsByHandle = new();
     readonly List<Win32Window> _windows = new();
     readonly List<Win32Window> _dueWindows = new();
+    List<Win32Window> _deferredPaintWindows = new();
+    List<Win32Window> _deferredPaintDrain = new();
+    int _paintDepth;
+    bool _deferredDrain;
     IntPtr _messageWindow;
     readonly ushort _messageClass;
     IntPtr _trayWindow;
@@ -557,9 +561,50 @@ public sealed unsafe class Win32Platform : PlatformBackend, IDisposable
 
     internal void Unregister(IntPtr hwnd) => _windowsByHandle.Remove(hwnd);
 
+    internal bool IsInPaint => _paintDepth > 0;
+
+    internal void EnterPaint() => _paintDepth++;
+
+    internal void DeferPaint(Win32Window window)
+    {
+        if (!_deferredPaintWindows.Contains(window))
+            _deferredPaintWindows.Add(window);
+    }
+
+    internal void ExitPaint()
+    {
+        if (_paintDepth <= 0) return;
+        if (--_paintDepth > 0) return;
+
+        if (_deferredPaintWindows.Count > 0)
+        {
+            (_deferredPaintWindows, _deferredPaintDrain) = (_deferredPaintDrain, _deferredPaintWindows);
+            try
+            {
+                for (int i = 0; i < _deferredPaintDrain.Count; i++)
+                {
+                    var w = _deferredPaintDrain[i];
+                    if (!w.IsClosed) w.ScheduleDeferredPaint();
+                }
+            }
+            finally
+            {
+                _deferredPaintDrain.Clear();
+            }
+        }
+
+        if (_deferredDrain)
+        {
+            _deferredDrain = false;
+            if (!_disposed && _messageWindow != IntPtr.Zero)
+                User32.PostMessageW(_messageWindow, WM_AWAUI_DRAIN, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
     internal void OnWindowClosed(Win32Window w)
     {
         _windows.Remove(w);
+        _deferredPaintWindows.Remove(w);
         if (_windows.Count == 0 && ExitOnLastWindowClose) Exit();
     }
 
@@ -577,7 +622,13 @@ public sealed unsafe class Win32Platform : PlatformBackend, IDisposable
             }
             if (hwnd == p._messageWindow)
             {
-                if (msg == WM_AWAUI_DRAIN) { p._dispatcher.Drain(); return IntPtr.Zero; }
+                if (msg == WM_AWAUI_DRAIN)
+                {
+                    // 绘制过程中若因 STA 等待重入消息循环，禁止在中途执行 UI 调度回调，推迟到外层 Paint 结束。
+                    if (p.IsInPaint) p._deferredDrain = true;
+                    else p._dispatcher.Drain();
+                    return IntPtr.Zero;
+                }
                 if (msg == WM_AWAUI_EXIT) { p._exitRequested = true; if (p._running) User32.PostQuitMessage(0); return IntPtr.Zero; }
                 if (msg == WM_AWAUI_TRAY) { p.HandleTrayMessage(wParam, lParam); return IntPtr.Zero; }
                 if (msg == WM_HOTKEY) { p._hotKeys?.HandleHotKey((int)wParam); return IntPtr.Zero; }

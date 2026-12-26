@@ -84,12 +84,12 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
     IntPtr _lastRefreshRateMonitor;
     static readonly UIntPtr FrameTimerId = new(0x4157);
 
-    /// <summary>当前是否正在执行 WM_PAINT 帧回调（用于推迟可能触发 COM/TSF/UIA 重入的原生存取）。</summary>
-    internal bool IsInPaint => _inPaint;
+    /// <summary>当前窗口或同线程另一窗口是否正在执行 WM_PAINT 帧回调（用于推迟可能触发 COM/TSF/UIA 重入的原生存取）。</summary>
+    internal bool IsInPaint => _inPaint || _platform.IsInPaint;
     internal bool IsClosed => _closed;
     internal long NextFrameDueTicks => _nextFrameDueTicks;
     internal bool CanPumpScheduledFrame =>
-        _frameScheduled && !_closed && !_inPaint && _visible && _hwnd != IntPtr.Zero && User32.IsIconic(_hwnd) == 0;
+        _frameScheduled && !_closed && !_inPaint && !_platform.IsInPaint && _visible && _hwnd != IntPtr.Zero && User32.IsIconic(_hwnd) == 0;
     internal bool IsFrameDue(long nowTicks) =>
         _frameScheduled && _nextFrameDueTicks <= nowTicks && CanPumpScheduledFrame;
     bool _closed;
@@ -569,7 +569,12 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
         if (_closed || _hwnd == IntPtr.Zero) return;
         var copy = rect; // in 参数不能被 lambda 捕获
         if (!_platform.Dispatcher.CheckAccess()) { _platform.Dispatcher.Post(() => Invalidate(copy)); return; }
-        if (_inPaint) { _framePending = true; return; }
+        if (_inPaint || _platform.IsInPaint)
+        {
+            _framePending = true;
+            if (!_inPaint) _platform.DeferPaint(this);
+            return;
+        }
         if (copy.IsEmpty || !copy.IsFinite)
         {
             _selfFrameInvalidate = false;
@@ -1071,7 +1076,7 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
     {
         if (_closed || _hwnd == IntPtr.Zero) return;
         // DestroyWindow 只能在所属线程调用；绘制回调中关闭会销毁正在绘制的窗口，推迟到当前消息之后
-        if (_inPaint || !_platform.Dispatcher.CheckAccess())
+        if (_inPaint || _platform.IsInPaint || !_platform.Dispatcher.CheckAccess())
         {
             _platform.Dispatcher.Post(Close);
             return;
@@ -1233,7 +1238,7 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
         string value = title ?? "";
         if (!_platform.Dispatcher.CheckAccess()) { _platform.Dispatcher.Post(() => SetTitle(value)); return; }
         // 绘制期间同步调用 SetWindowTextW 会发送 WM_SETTEXT，并可能唤醒 UIA/外壳钩子导致重入；推迟到本帧之后合并应用。
-        if (_inPaint)
+        if (IsInPaint)
         {
             _pendingTitle = value;
             if (!_titleUpdatePosted)
@@ -1255,7 +1260,7 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
             _pendingTitle = null;
             return;
         }
-        if (_inPaint)
+        if (IsInPaint)
         {
             if (_pendingTitle is not null)
             {
@@ -1390,12 +1395,31 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
         User32.UpdateWindow(_hwnd);
     }
 
+    internal void ScheduleDeferredPaint()
+    {
+        if (_closed || _hwnd == IntPtr.Zero || _inPaint || _platform.IsInPaint) return;
+        if (!_framePending) return;
+        _framePending = false;
+        if (_frameScheduled)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_nextFrameDueTicks <= now) InvalidateForFrame();
+            return;
+        }
+        RequestFrame();
+    }
+
     public override void RequestFrame()
     {
         if (_closed || _hwnd == IntPtr.Zero) return;
         if (!_platform.Dispatcher.CheckAccess()) { _platform.Dispatcher.Post(RequestFrame); return; }
         // 绘制中直接 InvalidateRect 会触发重入或在 EndPaint 时被验证掉，推迟到本次绘制结束后
-        if (_inPaint) { _framePending = true; return; }
+        if (_inPaint || _platform.IsInPaint)
+        {
+            _framePending = true;
+            if (!_inPaint) _platform.DeferPaint(this);
+            return;
+        }
         if (_frameScheduled) return;
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         long dueTicks = Win32FramePacingLogic.ComputeRequestedFrameDueTicks(
@@ -1983,7 +2007,12 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
                 if (wParam == (IntPtr)FrameTimerId.ToUInt64())
                 {
                     DisarmFrameTimer();
-                    if (_inPaint) _framePending = true;
+                    if (_inPaint || _platform.IsInPaint)
+                    {
+                        _frameScheduled = false;
+                        _framePending = true;
+                        if (!_inPaint) _platform.DeferPaint(this);
+                    }
                     else if (!_closed && _hwnd != IntPtr.Zero)
                     {
                         _frameScheduled = false;
@@ -1998,7 +2027,12 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
             case Win32Platform.WM_AWAUI_FRAME:
                 // 连续动画兜底消息：不阻塞在 DwmFlush，直接安排重绘。
                 if (_closed || _hwnd == IntPtr.Zero) return IntPtr.Zero;
-                if (_inPaint) _framePending = true;
+                if (_inPaint || _platform.IsInPaint)
+                {
+                    _frameScheduled = false;
+                    _framePending = true;
+                    if (!_inPaint) _platform.DeferPaint(this);
+                }
                 else
                 {
                     _frameScheduled = false;
@@ -2192,7 +2226,7 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
                                 sizeChanged: resized,
                                 isInteractiveResize: _inSizeMove || _inBorderlessResize,
                                 isNestedSizeMessage: isNestedSize,
-                                isInPaint: _inPaint,
+                                isInPaint: _inPaint || _platform.IsInPaint,
                                 isClosed: _closed,
                                 isVisible: _visible,
                                 hasHandle: _hwnd != IntPtr.Zero,
@@ -2463,11 +2497,13 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
 
     void Paint()
     {
-        if (_inPaint)
+        if (_inPaint || _platform.IsInPaint)
         {
-            // 重入 WM_PAINT（例如帧内 COM/TSF/UIA/OLE 调用进入 STA 模态循环）：
-            // 验证当前更新区域防止嵌套消息循环空转，标记 _framePending 由外层帧末尾补绘，绝不破坏外层 _inPaint 状态。
+            // 重入 WM_PAINT（同一窗口或同线程另一窗口在帧内因 COM/TSF/UIA/OLE/STA 等待进入模态消息循环）：
+            // 同线程多个窗口共享同一套渲染后端（GpuRenderBackend / FrameRecorder / FrameGraph），绝不可跨窗口重入绘制。
+            // 先验证当前更新区域防止嵌套消息循环空转，标记 _framePending 由外层帧末尾补绘。
             _framePending = true;
+            if (!_inPaint) _platform.DeferPaint(this);
             if (_hwnd != IntPtr.Zero)
             {
                 PAINTSTRUCT nestedPs;
@@ -2481,6 +2517,20 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
             ReportReentrantPaintDiagnostic();
             return;
         }
+
+        _platform.EnterPaint();
+        try
+        {
+            PaintCore();
+        }
+        finally
+        {
+            _platform.ExitPaint();
+        }
+    }
+
+    void PaintCore()
+    {
 
         _frameScheduled = false;
         DisarmFrameTimer();
@@ -2628,7 +2678,7 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
     /// <summary>绘制回调之外渲染完成（例如框架主动渲染）时立即呈现，不再触发 OnFrame。</summary>
     internal void PresentOutsidePaint()
     {
-        if (_inPaint || _closed || _hwnd == IntPtr.Zero) return;
+        if (_inPaint || _platform.IsInPaint || _closed || _hwnd == IntPtr.Zero) return;
         _surface.ConsumePendingBlit(out bool fullBlit, out var surfaceDamage);
         if (!fullBlit && surfaceDamage.IsEmpty)
         {

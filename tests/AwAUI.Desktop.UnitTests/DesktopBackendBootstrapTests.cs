@@ -1,6 +1,7 @@
 namespace AwAUI.Desktop.UnitTests;
 
 /// <summary>桌面平台元包注入应用程序集的 bootstrap 回归。</summary>
+[Collection(nameof(RunRootCollection))]
 public class DesktopBackendBootstrapTests
 {
 #if AWAUI_LINUX
