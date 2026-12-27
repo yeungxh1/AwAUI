@@ -27,6 +27,26 @@ public class DesktopBackendBootstrapTests
             Environment.SetEnvironmentVariable(variable, previous);
         }
     }
+
+    [Theory]
+    [InlineData("framebuffer")]
+    [InlineData("fbdev")]
+    public void Linux_framebuffer_backend_forces_software_renderer(string backend)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        const string variable = "AWAUI_LINUX_BACKEND";
+        string? previous = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, backend);
+            using var instance = DesktopPlatform.CreateRenderer(preferGpu: true);
+            Assert.IsType<Render.SoftwareRenderBackend>(instance);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+        }
+    }
 #endif
 
     [Fact]
@@ -49,9 +69,17 @@ public class DesktopBackendBootstrapTests
         {
             expectedTargetOS = "Linux";
             string? requested = Environment.GetEnvironmentVariable("AWAUI_LINUX_BACKEND");
-            bool wayland = string.Equals(requested, "wayland", StringComparison.OrdinalIgnoreCase)
-                || (!string.Equals(requested, "x11", StringComparison.OrdinalIgnoreCase) && Wayland.WaylandPlatform.IsAvailable());
-            expectedBackend = wayland ? "AwAUI.Wayland" : "AwAUI.X11";
+            if (string.Equals(requested, "framebuffer", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(requested, "fbdev", StringComparison.OrdinalIgnoreCase))
+            {
+                expectedBackend = "AwAUI.Framebuffer";
+            }
+            else
+            {
+                bool wayland = string.Equals(requested, "wayland", StringComparison.OrdinalIgnoreCase)
+                    || (!string.Equals(requested, "x11", StringComparison.OrdinalIgnoreCase) && Wayland.WaylandPlatform.IsAvailable());
+                expectedBackend = wayland ? "AwAUI.Wayland" : "AwAUI.X11";
+            }
         }
 #endif
         else

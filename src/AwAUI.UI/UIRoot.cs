@@ -362,6 +362,9 @@ public sealed class UIRoot
     /// <summary>首帧前已登记但尚未挂载的根节点（<see cref="SetPendingRoot"/>）。</summary>
     internal Node? PendingRoot => _rootDirty ? _pendingRoot : null;
 
+    /// <summary>当前是否正处于帧构建或帧管线执行期间（此时同步调用 <see cref="RunFrame"/> 会重入报错）。</summary>
+    internal bool IsInFrame => _inFrame || _inPipeline;
+
     /// <summary>
     /// 需要一帧：有待重建的组件，或（存在 <see cref="Pipeline"/> 时）元素上有脏标记，或渲染管线的滚动需要后续的帧
     /// （<see cref="RenderPipeline.NeedsAnimationFrame"/>：平滑滚动、惯性、覆盖式滚动条淡出等），这样 <see cref="UIHost"/>
@@ -394,14 +397,12 @@ public sealed class UIRoot
         _pendingRoot = root ?? throw new ArgumentNullException(nameof(root));
         _rootDirty = true;
         RunFrame();
+        Host?.OnDirectRootTreeReplaced(RootNode);
     }
 
-    /// <summary>当前是否正处于帧执行或管线运行过程中。</summary>
-    internal bool IsInFrame => _inFrame || _inPipeline;
-
     /// <summary>
-    /// 登记待挂载的根节点但不执行帧；随后的 <see cref="RunFrame"/> 完成挂载。
-    /// 宿主在首帧前运行配置回调（主题、服务容器等）或帧内替换根内容时使用。
+    /// 登记待挂载（或待卸载，<paramref name="root"/> 为 null）的根节点但不执行帧；随后的 <see cref="RunFrame"/> 完成挂载或卸载。
+    /// 宿主在首帧前配置回调或帧内延迟换根时使用。
     /// </summary>
     internal void SetPendingRoot(Node? root)
     {
@@ -417,6 +418,7 @@ public sealed class UIRoot
         _pendingRoot = null;
         _rootDirty = true;
         RunFrame();
+        Host?.OnDirectRootTreeReplaced(null);
     }
 
     // ------------------------------------------------------------ 帧

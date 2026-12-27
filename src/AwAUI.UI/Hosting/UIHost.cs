@@ -797,14 +797,20 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
     public void AddStyleSheet(string css, string? sourceName = null) => Pipeline.AddStyleSheet(css, sourceName);
 
     bool _configuringBeforeFirstFrame;
+    bool _suppressDirectRootSync;
 
-    /// <summary>挂载根节点（通常是根组件）并请求第一帧。已挂载后再次调用会替换根节点并触发整帧重绘。</summary>
+    /// <summary>宿主挂载或卸载根节点时通知所属 <see cref="Window"/> 保持 <see cref="Window.Content"/> 同步。</summary>
+    internal Action<Node?>? RootNodeChanged;
+
+    /// <summary>挂载根节点（通常是根组件）并请求第一帧；若在帧执行期间调用则延迟到下一帧生效。</summary>
     public void Mount(Node root)
     {
         if (root is null) throw new ArgumentNullException(nameof(root));
+        if (_disposed) return;
         if (_configuringBeforeFirstFrame)
         {
             Root.SetPendingRoot(root);
+            RootNodeChanged?.Invoke(root);
             return;
         }
         if (_inRunFrame || Root.IsInFrame)
@@ -812,18 +818,21 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
             Root.SetPendingRoot(root);
             Pipeline.InvalidateAll();
             _needsPresent = true;
+            RootNodeChanged?.Invoke(root);
             RequestFrame();
             return;
         }
         Mount(root, null);
     }
 
-    /// <summary>卸载当前根节点，同步清空原生视图并请求整帧重绘。</summary>
+    /// <summary>卸载当前根节点并请求清屏呈现；若在帧执行期间调用则延迟到下一帧生效。</summary>
     public void Unmount()
     {
+        if (_disposed) return;
         if (_configuringBeforeFirstFrame)
         {
             Root.SetPendingRoot(null);
+            RootNodeChanged?.Invoke(null);
             return;
         }
         if (_inRunFrame || Root.IsInFrame)
@@ -831,11 +840,34 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
             Root.SetPendingRoot(null);
             Pipeline.InvalidateAll();
             _needsPresent = true;
+            RootNodeChanged?.Invoke(null);
             RequestFrame();
             return;
         }
         Pipeline.InvalidateAll();
-        Root.Unmount();
+        _suppressDirectRootSync = true;
+        try
+        {
+            Root.Unmount();
+        }
+        finally
+        {
+            _suppressDirectRootSync = false;
+        }
+        _needsPresent = true;
+        RootNodeChanged?.Invoke(null);
+        SyncNativeViews();
+        ApplySizeToContent();
+        RequestFrame();
+    }
+
+    /// <summary>调用方直接调用 <see cref="UIRoot.Mount"/> / <see cref="UIRoot.Unmount"/> 时，确保宿主同步呈现并清理旧像素。</summary>
+    internal void OnDirectRootTreeReplaced(Node? root)
+    {
+        if (_suppressDirectRootSync || _disposed) return;
+        RootNodeChanged?.Invoke(root);
+        if (_inRunFrame) return;
+        Pipeline.InvalidateAll();
         _needsPresent = true;
         SyncNativeViews();
         ApplySizeToContent();
@@ -848,7 +880,12 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
     /// </summary>
     internal void Mount(Node root, Action<UIHost>? beforeFirstFrame)
     {
-        bool replacing = Root.RootNode is not null;
+        if (root is null) throw new ArgumentNullException(nameof(root));
+        if (Root.RootNode is not null)
+        {
+            Pipeline.InvalidateAll();
+            _needsPresent = true;
+        }
         if (beforeFirstFrame is not null)
         {
             Root.SetPendingRoot(root);
@@ -862,16 +899,23 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
                 _configuringBeforeFirstFrame = false;
             }
         }
-        if (replacing) Pipeline.InvalidateAll();
         // 立即执行一帧（Build → Style → Layout → Paint）；光栅化留给下一次帧时钟回调
         long sw = Stopwatch.GetTimestamp();
-        if (beforeFirstFrame is null) Root.Mount(root);
-        else Root.RunFrame();
+        _suppressDirectRootSync = true;
+        try
+        {
+            if (beforeFirstFrame is null) Root.Mount(root);
+            else Root.RunFrame();
+        }
+        finally
+        {
+            _suppressDirectRootSync = false;
+        }
+        RootNodeChanged?.Invoke(Root.RootNode);
         double total = FrameClock.ElapsedMs(sw);
         var t = Pipeline.LastTimings;
         LastFrame = new HostFrameStatistics(Root.FrameNumber, Math.Max(0, total - t.StyleMs - t.LayoutMs - t.PaintMs), t, 0, total, false);
         MountStatistics = LastFrame;
-        if (replacing) _needsPresent = true;
         if (AwAUI.Diagnostics.DiagnosticsFeature.IsEnabled && _dispatcher is not null)
             _agentSession ??= AgentSession.TryAttach(this);
         SyncNativeViews();

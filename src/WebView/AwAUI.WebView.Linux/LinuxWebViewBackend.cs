@@ -263,6 +263,18 @@ internal sealed unsafe class LinuxWebViewInstance : WebViewInstance
     bool _lastLoadFailed;
     bool _disposed;
 
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X11Platform, IDisposable> s_x11GlibPollRegistrations = new();
+
+    static void EnsureX11GlibPollRegistered(X11Platform platform, IntPtr glibCtx)
+    {
+        lock (s_x11GlibPollRegistrations)
+        {
+            if (s_x11GlibPollRegistrations.TryGetValue(platform, out _)) return;
+            // 同一个默认 GLib 上下文仅接入一次，且保留到 X11 宿主循环结束，确保最后一个视图销毁后在途异步操作仍可排空。
+            s_x11GlibPollRegistrations.Add(platform, platform.RegisterPollSource(new X11GlibPollSource(glibCtx)));
+        }
+    }
+
     internal LinuxWebViewInstance(WindowImpl hostWindow, WebViewCreationOptions options, IWebViewEvents events)
     {
         _events = events;
@@ -280,10 +292,17 @@ internal sealed unsafe class LinuxWebViewInstance : WebViewInstance
                     throw new WebViewInitializationException(WebViewFailureReason.LibraryLoadFailed, "GTK3 initialization failed for X11 WebKitGTK embedding.");
 
                 IntPtr glibCtx = WebKitGtkNative.g_main_context_default();
-                _x11GlibPump = x11Window.HostPlatform.RegisterLoopPump(() =>
+                if (glibCtx != IntPtr.Zero && WebKitGtkNative.SupportsGlibMainContextPoll)
                 {
-                    for (int i = 0; i < 32 && WebKitGtkNative.g_main_context_iteration(glibCtx, 0) != 0; i++) { }
-                }, maxPollIntervalMs: 12);
+                    EnsureX11GlibPollRegistered(x11Window.HostPlatform, glibCtx);
+                }
+                else
+                {
+                    _x11GlibPump = x11Window.HostPlatform.RegisterLoopPump(() =>
+                    {
+                        for (int i = 0; i < 32 && WebKitGtkNative.g_main_context_iteration(glibCtx, 0) != 0; i++) { }
+                    }, maxPollIntervalMs: 12);
+                }
             }
 
             if (hostWindow is WaylandWindow wayland)
@@ -569,7 +588,50 @@ internal sealed unsafe class LinuxWebViewInstance : WebViewInstance
     public override void PostWebMessage(string message)
     {
         if (_disposed || _webView == IntPtr.Zero) return;
-        _ = EvaluateScriptAsync(WebViewBridgeProtocol.BuildDispatchCall(message), CancellationToken.None);
+        bool useEvaluateApi = WebKitGtkNative.webkit_web_view_evaluate_javascript != null;
+        if (!useEvaluateApi && WebKitGtkNative.webkit_web_view_run_javascript == null) return;
+
+        // 单向通知直接提交脚本且不传异步完成回调（callback = NULL），省去 TaskCompletionSource、EvalCall、
+        // 字典追踪与整串脚本托管分配，同时保持完整字符串语义与跨版本稳定性（#259）。
+        IntPtr cancellable = EnsureCancellable();
+        Span<char> stackChars = stackalloc char[512];
+        Span<byte> stackUtf8 = stackalloc byte[1024];
+        char[]? rentedChars = null;
+        byte[]? rentedBytes = null;
+        try
+        {
+            ReadOnlySpan<char> scriptSpan = stackChars;
+            if (WebViewBridgeProtocol.TryWriteDispatchCall(message, stackChars, out int requiredChars))
+            {
+                scriptSpan = stackChars.Slice(0, requiredChars);
+            }
+            else
+            {
+                rentedChars = System.Buffers.ArrayPool<char>.Shared.Rent(requiredChars);
+                int writtenChars = WebViewBridgeProtocol.WriteDispatchCall(message, requiredChars, rentedChars);
+                scriptSpan = rentedChars.AsSpan(0, writtenChars);
+            }
+
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(scriptSpan.Length);
+            Span<byte> utf8 = maxBytes < stackUtf8.Length
+                ? stackUtf8
+                : (rentedBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes + 1));
+            int writtenBytes = Encoding.UTF8.GetBytes(scriptSpan, utf8);
+            utf8[writtenBytes] = 0;
+
+            fixed (byte* p = utf8)
+            {
+                if (useEvaluateApi)
+                    WebKitGtkNative.webkit_web_view_evaluate_javascript(_webView, p, writtenBytes, null, null, cancellable, IntPtr.Zero, IntPtr.Zero);
+                else
+                    WebKitGtkNative.webkit_web_view_run_javascript(_webView, p, cancellable, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+        finally
+        {
+            if (rentedBytes is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytes);
+            if (rentedChars is not null) System.Buffers.ArrayPool<char>.Shared.Return(rentedChars);
+        }
     }
 
     public override void OpenDevTools()

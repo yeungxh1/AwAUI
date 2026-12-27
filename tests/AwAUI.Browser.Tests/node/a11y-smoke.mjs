@@ -23,9 +23,11 @@ const { document, canvas } = shim;
 
 const actions = [];
 const focuses = [];
+const keys = [];
 const callbacks = {
     OnA11yAction(handle, nodeId, kind, value) { actions.push({ handle, nodeId, kind, value }); },
     OnA11yFocus(handle, nodeId) { focuses.push({ handle, nodeId }); },
+    OnKey(handle, down, code, key, keyCode) { keys.push({ handle, down, code, key, keyCode }); return true; },
     OnActivation() { }, OnLifecycle() { }, OnFullscreen() { },
 };
 globalThis.getDotnetRuntime = () => ({
@@ -76,7 +78,14 @@ const live = find(container, 'live');
 check('nodes created and linked', !!rootEl && !!btn && !!txt && !!slider && !!live && rootEl.children.length === 4,
     `root children=${rootEl?.children.length}`);
 check('root role mapped to application', rootEl.getAttribute('role') === 'application');
-check('button name and focusability', btn.getAttribute('role') === 'button' && btn.textContent === '关闭' && btn.getAttribute('tabindex') === '-1');
+check('button name and roving tabindex', btn.getAttribute('role') === 'button' && btn.textContent === '关闭' && btn.getAttribute('tabindex') === '0');
+check('non-focused focusable proxies keep tabindex=-1', txt.getAttribute('tabindex') === '-1' && slider.getAttribute('tabindex') === '-1');
+const proxyTextarea = document.querySelector('textarea');
+check('IME proxy textarea is not aria-hidden and tracks active descendant',
+    !!proxyTextarea && proxyTextarea.getAttribute('aria-hidden') === null &&
+    proxyTextarea.getAttribute('aria-activedescendant') === btn.getAttribute('id') &&
+    proxyTextarea.getAttribute('aria-label') === '关闭',
+    `aria-hidden=${proxyTextarea?.getAttribute('aria-hidden')} ad=${proxyTextarea?.getAttribute('aria-activedescendant')} label=${proxyTextarea?.getAttribute('aria-label')}`);
 check('bounds applied', btn.style.left === '10px' && btn.style.top === '20px' && btn.style.width === '80px' && btn.style.height === '30px',
     `${btn.style.left},${btn.style.top} ${btn.style.width}x${btn.style.height}`);
 check('textbox is editable and shows value',
@@ -119,8 +128,44 @@ check('live text cleared before rewrite', live.textContent === '', `"${live.text
 await tick();
 check('live text rewritten', live.textContent === '已更新', `"${live.textContent}"`);
 
-// 复用节点 id：元素对象不变
-check('node element reused across updates', find(container, 'btn') === btn);
+// Tab 在影子树代理上转发给框架 OnKey 并 preventDefault
+keys.length = 0;
+const tabEvent = btn.fire('keydown', { key: 'Tab', code: 'Tab' });
+check('Tab on proxy forwards to OnKey and prevents default',
+    keys.length === 1 && keys[0].key === 'Tab' && tabEvent.defaultPrevented,
+    JSON.stringify(keys));
+
+// 无聚焦节点时第一个可聚焦代理获得 roving tabindex="0"
+const unfocusedModel = model('已保存');
+unfocusedModel.n[1].st = [];
+check('unfocused update', glue.a11yUpdate(1, JSON.stringify(unfocusedModel)) === true);
+check('first focusable proxy receives tabindex=0 when nothing is focused',
+    btn.getAttribute('tabindex') === '0' && txt.getAttribute('tabindex') === '-1');
+
+// 密码框代理：不设 contenteditable（避免掩码圆点经 input 回写覆盖真密码），但仍可 roving 聚焦并标 aria-roledescription=password
+const pwdModel = {
+    v: 1, sv: 3, r: 'root',
+    n: [
+        { i: 'root', r: 'application', b: [0, 0, 640, 440], c: ['pwd'] },
+        { i: 'pwd', r: 'textbox', nm: '密码', v: '••••••', st: ['password'], a: [1, 3], b: [10, 20, 120, 24] },
+    ],
+};
+check('password model update', glue.a11yUpdate(1, JSON.stringify(pwdModel)) === true);
+const pwdEl = find(container, 'pwd');
+actions.length = 0;
+pwdEl.textContent = '••••••a';
+pwdEl.fire('input');
+check('password proxy is not contenteditable, has roledescription, keeps roving tabindex, and ignores input',
+    pwdEl.getAttribute('contenteditable') === null &&
+    pwdEl.getAttribute('aria-roledescription') === 'password' &&
+    pwdEl.getAttribute('tabindex') === '0' &&
+    actions.length === 0,
+    `ce=${pwdEl.getAttribute('contenteditable')} rd=${pwdEl.getAttribute('aria-roledescription')} ti=${pwdEl.getAttribute('tabindex')} actions=${actions.length}`);
+
+// 恢复常规模型验证元素复用
+check('restore standard model', glue.a11yUpdate(1, JSON.stringify(model('已更新'))) === true);
+const btn2 = find(container, 'btn');
+check('node element reused across updates', glue.a11yUpdate(1, JSON.stringify(model('已更新'))) === true && find(container, 'btn') === btn2);
 
 // 移除节点
 const smaller = { v: 1, sv: 2, r: 'root', n: [{ i: 'root', r: 'application', b: [0, 0, 640, 440], c: [] }] };
