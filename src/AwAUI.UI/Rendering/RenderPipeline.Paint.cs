@@ -451,6 +451,7 @@ public sealed partial class RenderPipeline
         _dc = dc;
         _hits.Clear();
         _hitClips.Clear();
+        _stretchSpaceCount = 0;
         _hitRadii.Clear();
         _next3DContextId = 0;
         _has3DHits = false;
@@ -522,6 +523,7 @@ public sealed partial class RenderPipeline
                     }
                     _hits.Clear();
                     _hitClips.Clear();
+                    _stretchSpaceCount = 0;
                     _hitRadii.Clear();
                     _next3DContextId = 0;
                     _has3DHits = false;
@@ -1442,7 +1444,7 @@ public sealed partial class RenderPipeline
                 if (mb is not { HasBox: true, Style: { } ms }) continue;
                 // 有变换 / clip-path / filter 的上下文是其全部后代的包含块与裁剪作用域，不逃逸（整体施加外部裁剪链）
                 if (clipAbove && mb.Element.Parent is not null && IsStackingContext(mb) && !HasGeometryEffects(ms)) mb.ClipEscape = true;
-                if (ClipsOverflow(ms) && ms.Display != CssDisplay.Contents) clipAbove = true;
+                if (ClipsScrollContent(path[i], ms)) clipAbove = true;
             }
         }
         positioned.Clear();
@@ -2217,8 +2219,7 @@ public sealed partial class RenderPipeline
             }
             return;
         }
-        var savedClip = _hitClip;
-        var savedShape = _hitClipShape;
+        var savedClip = (_hitClip, _hitClipShape, _hitSpace, _cull);
         if (UsedPreserve3D(ctx))
         {
             if (_dc is { } pdc && _suppressLayerPush == 0)
@@ -2287,8 +2288,7 @@ public sealed partial class RenderPipeline
                 Paint3DRenderingContextBody(ctx, isRoot: false);
                 _dc?.Restore();
             }
-            _hitClip = savedClip;
-            _hitClipShape = savedShape;
+            (_hitClip, _hitClipShape, _hitSpace, _cull) = savedClip;
             return;
         }
         if (_dc is { } ndc && _suppressLayerPush == 0)
@@ -2512,8 +2512,7 @@ public sealed partial class RenderPipeline
             LeaveEffects(scope);
             if (needSave) _dc?.Restore();
         }
-        _hitClip = savedClip;
-        _hitClipShape = savedShape;
+        (_hitClip, _hitClipShape, _hitSpace, _cull) = savedClip;
     }
 
     /// <summary>
@@ -2763,8 +2762,7 @@ public sealed partial class RenderPipeline
     /// <summary>逃逸上下文自身的一块（0 背景边框、1 内容、2 轮廓），在自身的裁剪链下绘制。</summary>
     void PaintOwnPiece(RenderBox ctx, int piece, bool isRoot)
     {
-        var savedClip = _hitClip;
-        var savedShape = _hitClipShape;
+        var savedClip = (_hitClip, _hitClipShape, _hitSpace, _cull);
         _dc?.Save();
         ApplyClipChain(ctx);
         if (piece == 0) PaintDecorations(ctx, isRoot);
@@ -2775,8 +2773,7 @@ public sealed partial class RenderPipeline
             PaintOutline(ctx);
         }
         _dc?.Restore();
-        _hitClip = savedClip;
-        _hitClipShape = savedShape;
+        (_hitClip, _hitClipShape, _hitSpace, _cull) = savedClip;
     }
 
     /// <summary>层叠项按 <see cref="_layeringSerial"/> 缓存在上下文上；层叠结构变化后重新收集。</summary>
@@ -2866,14 +2863,12 @@ public sealed partial class RenderPipeline
     void PaintPositioned(RenderBox b)
     {
         if (Culled(b)) return;
-        var savedClip = _hitClip;
-        var savedShape = _hitClipShape;
+        var savedClip = (_hitClip, _hitClipShape, _hitSpace, _cull);
         _dc?.Save();
         ApplyClipChain(b);
         PaintElement(b);
         _dc?.Restore();
-        _hitClip = savedClip;
-        _hitClipShape = savedShape;
+        (_hitClip, _hitClipShape, _hitSpace, _cull) = savedClip;
     }
 
     void PaintPositionedBatch(List<RenderBox> zero, int start, int end)
@@ -2886,8 +2881,7 @@ public sealed partial class RenderPipeline
         }
         if (firstVisible < 0) return;
 
-        var savedClip = _hitClip;
-        var savedShape = _hitClipShape;
+        var savedClip = (_hitClip, _hitClipShape, _hitSpace, _cull);
         _dc?.Save();
         ApplyClipChain(zero[firstVisible]);
         for (int k = firstVisible; k <= end; k++)
@@ -2896,8 +2890,7 @@ public sealed partial class RenderPipeline
             if (!Culled(b)) PaintElement(b);
         }
         _dc?.Restore();
-        _hitClip = savedClip;
-        _hitClipShape = savedShape;
+        (_hitClip, _hitClipShape, _hitSpace, _cull) = savedClip;
     }
 
     // ------------------------------------------------------------ 元素
@@ -3036,76 +3029,95 @@ public sealed partial class RenderPipeline
     void PaintContent(RenderBox b)
     {
         var s = b.Style!;
-        bool clip = ClipsOverflow(s) && s.Display != CssDisplay.Contents;
         // 跨越 visibility: collapse 的行 / 列的单元格：内容裁剪到单元格（CSS 2.1 §17.5.5）
-        if (!clip && _tableLayout && b.Layout is { TableCellClipped: true }) clip = true;
-        var savedClip = _hitClip;
-        var savedShape = _hitClipShape;
+        bool clip = ClipsScrollContent(b.Element, s) || (_tableLayout && b.Layout is { TableCellClipped: true });
+        if (clip)
+            PaintClippedContent(b, s);
+        else
+            PaintContentBody(b, s);
+        // 折叠边框模型的表格：所有单元格之后按格线画边框
+        if (_tableLayout && b.Kind == BoxKind.Container) PaintCollapsedTableBorders(b);
+    }
+
+    // 独立成非内联方法，避免深层非裁剪子树递归时在 PaintContent 栈帧上保留大量裁剪/图层局部变量。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    void PaintClippedContent(RenderBox b, ComputedStyle s)
+    {
+        var savedClip = (_hitClip, _hitClipShape, _hitSpace, _cull);
         LayerFrame? scrollOrClipFrame = null;
         LayerFrame? scrollInnerFrame = null;
         bool pausedParent = false;
-        if (clip)
+        if (_dc is { } dc)
         {
-            if (_dc is { } dc)
+            bool isRootStretch = _suppressLayerPush == 0 && b.Element.Parent is null && b.Element._scroll is { HasStretch: true };
+            bool isScroll = _suppressLayerPush == 0 && b.Element.Parent is not null && ScrollAxes(b.Element) != 0 && b.Element._scroll is not null;
+            bool isClipLayer = _suppressLayerPush == 0 && !isScroll && b.Element.Parent is not null && CreatesClipLayer(b.Element, b);
+            if ((isScroll || isClipLayer || isRootStretch) && CurrentLayer is { } cur)
             {
-                bool isScroll = _suppressLayerPush == 0 && b.Element.Parent is not null && ScrollAxes(b.Element) != 0 && b.Element._scroll is not null;
-                bool isClipLayer = _suppressLayerPush == 0 && !isScroll && b.Element.Parent is not null && CreatesClipLayer(b.Element, b);
-                if ((isScroll || isClipLayer) && CurrentLayer is { } cur)
+                PauseLayerSegment(cur);
+                pausedParent = true;
+                dc.Save();
+                var stretch = ClipToPaddingBox(b);
+                if (isRootStretch)
                 {
-                    PauseLayerSegment(cur);
-                    pausedParent = true;
-                    dc.Save();
-                    ClipToPaddingBox(b);
+                    var viewport = ScrollViewportRect(b.Element);
+                    scrollOrClipFrame = PushLayerFrame(
+                        b.Element.UniqueId,
+                        SyntheticId(b.Element.UniqueId, SyntheticClip, 0),
+                        LayerFrameKind.Content,
+                        viewport,
+                        CompositorProps.Identity,
+                        new RoundRect(viewport, 0),
+                        LayerReasons.None,
+                        dc: null,
+                        startByte: -1,
+                        isLocalUnit: cur.IsLocalUnit,
+                        unitOrigin: cur.UnitOrigin);
+                    scrollInnerFrame = PushLayerFrame(
+                        b.Element.UniqueId,
+                        SyntheticId(b.Element.UniqueId, SyntheticGroupContent, 0),
+                        LayerFrameKind.Content,
+                        viewport,
+                        CompositorProps.Identity.WithTransform(stretch),
+                        clip: null,
+                        LayerReasons.None,
+                        dc,
+                        dc.CommandByteLength,
+                        isLocalUnit: cur.IsLocalUnit,
+                        unitOrigin: cur.UnitOrigin);
+                }
+                else if (isScroll)
+                {
                     var paddingClip = PaddingBox(b.Element, 0, 0);
                     var clipReasons = !paddingClip.IsRect ? LayerReasons.ClipWithRadius : LayerReasons.None;
-                    if (isScroll)
+                    var controller = b.Element._scroll!;
+                    float appliedX = (float)controller._appliedX;
+                    float appliedY = (float)controller._appliedY;
+                    bool inner = appliedX != 0 || appliedY != 0 || !stretch.IsIdentity;
+                    var contentSize = controller._hasMetrics ? controller.ContentSize : b.Border.Size;
+                    scrollOrClipFrame = PushLayerFrame(
+                        b.Element.UniqueId,
+                        SyntheticId(b.Element.UniqueId, SyntheticScroll, 0),
+                        LayerFrameKind.Scroll,
+                        b.Border,
+                        CompositorProps.Identity.WithScrollOffset(new Point(appliedX, appliedY)),
+                        paddingClip,
+                        LayerReasons.Scroll | clipReasons,
+                        dc: inner ? null : dc,
+                        startByte: inner ? -1 : dc.CommandByteLength,
+                        contentSize: contentSize,
+                        isLocalUnit: cur.IsLocalUnit,
+                        unitOrigin: cur.UnitOrigin);
+                    if (inner)
                     {
-                        var controller = b.Element._scroll!;
-                        float appliedX = (float)controller._appliedX;
-                        float appliedY = (float)controller._appliedY;
-                        var contentSize = controller._hasMetrics ? controller.ContentSize : b.Border.Size;
-                        scrollOrClipFrame = PushLayerFrame(
+                        scrollInnerFrame = PushLayerFrame(
                             b.Element.UniqueId,
-                            SyntheticId(b.Element.UniqueId, SyntheticScroll, 0),
-                            LayerFrameKind.Scroll,
-                            b.Border,
-                            CompositorProps.Identity.WithScrollOffset(new Point(appliedX, appliedY)),
-                            paddingClip,
-                            LayerReasons.Scroll | clipReasons,
-                            dc: (appliedX != 0 || appliedY != 0) ? null : dc,
-                            startByte: (appliedX != 0 || appliedY != 0) ? -1 : dc.CommandByteLength,
-                            contentSize: contentSize,
-                            isLocalUnit: cur.IsLocalUnit,
-                            unitOrigin: cur.UnitOrigin);
-                        if (appliedX != 0 || appliedY != 0)
-                        {
-                            scrollInnerFrame = PushLayerFrame(
-                                b.Element.UniqueId,
-                                SyntheticId(b.Element.UniqueId, SyntheticGroupContent, 0),
-                                LayerFrameKind.Content,
-                                b.Border,
-                                CompositorProps.Identity.WithTransform(Matrix3x2.CreateTranslation(appliedX, appliedY)),
-                                clip: null,
-                                LayerReasons.None,
-                                dc,
-                                dc.CommandByteLength,
-                                isLocalUnit: cur.IsLocalUnit,
-                                unitOrigin: cur.UnitOrigin);
-                        }
-                    }
-                    else
-                    {
-                        var clipLayerId = IsStackingContext(b)
-                            ? SyntheticId(b.Element.UniqueId, SyntheticClip, 0)
-                            : LayerId.FromElementId(b.Element.UniqueId);
-                        scrollOrClipFrame = PushLayerFrame(
-                            b.Element.UniqueId,
-                            clipLayerId,
+                            SyntheticId(b.Element.UniqueId, SyntheticGroupContent, 0),
                             LayerFrameKind.Content,
                             b.Border,
-                            CompositorProps.Identity,
-                            paddingClip,
-                            clipReasons,
+                            CompositorProps.Identity.WithTransform(stretch * Matrix3x2.CreateTranslation(appliedX, appliedY)),
+                            clip: null,
+                            LayerReasons.None,
                             dc,
                             dc.CommandByteLength,
                             isLocalUnit: cur.IsLocalUnit,
@@ -3114,15 +3126,46 @@ public sealed partial class RenderPipeline
                 }
                 else
                 {
-                    dc.Save();
-                    ClipToPaddingBox(b);
+                    var paddingClip = PaddingBox(b.Element, 0, 0);
+                    var clipReasons = !paddingClip.IsRect ? LayerReasons.ClipWithRadius : LayerReasons.None;
+                    var clipLayerId = IsStackingContext(b)
+                        ? SyntheticId(b.Element.UniqueId, SyntheticClip, 0)
+                        : LayerId.FromElementId(b.Element.UniqueId);
+                    scrollOrClipFrame = PushLayerFrame(
+                        b.Element.UniqueId,
+                        clipLayerId,
+                        LayerFrameKind.Content,
+                        b.Border,
+                        CompositorProps.Identity,
+                        paddingClip,
+                        clipReasons,
+                        dc,
+                        dc.CommandByteLength,
+                        isLocalUnit: cur.IsLocalUnit,
+                        unitOrigin: cur.UnitOrigin);
                 }
             }
             else
             {
+                dc.Save();
                 ClipToPaddingBox(b);
             }
         }
+        else
+        {
+            ClipToPaddingBox(b);
+        }
+        PaintContentBody(b, s);
+        if (scrollInnerFrame is not null) PopLayerFrame();
+        if (scrollOrClipFrame is not null) PopLayerFrame();
+        _dc?.Restore();
+        if (pausedParent && _dc is { } dcEnd)
+            ResumeLayerSegment(CurrentLayer, dcEnd, CurrentLayer?.IsLocalUnit ?? false, CurrentLayer?.UnitOrigin ?? default);
+        (_hitClip, _hitClipShape, _hitSpace, _cull) = savedClip;
+    }
+
+    void PaintContentBody(RenderBox b, ComputedStyle s)
+    {
         if (b.Kind == BoxKind.Paragraph)
         {
             // 段落列表项的 outside 标记（容器列表项的标记经 LayoutMapper.PaintOrder 绘制）
@@ -3208,18 +3251,6 @@ public sealed partial class RenderPipeline
                 }
             }
         }
-        if (clip)
-        {
-            if (scrollInnerFrame is not null) PopLayerFrame();
-            if (scrollOrClipFrame is not null) PopLayerFrame();
-            _dc?.Restore();
-            if (pausedParent && _dc is { } dc)
-                ResumeLayerSegment(CurrentLayer, dc, CurrentLayer?.IsLocalUnit ?? false, CurrentLayer?.UnitOrigin ?? default);
-        }
-        // 折叠边框模型的表格：所有单元格之后按格线画边框
-        if (_tableLayout && b.Kind == BoxKind.Container) PaintCollapsedTableBorders(b);
-        _hitClip = savedClip;
-        _hitClipShape = savedShape;
     }
 
     /// <summary>
@@ -3644,8 +3675,18 @@ public sealed partial class RenderPipeline
     }
 
     /// <summary>裁剪到内边距盒（溢出裁剪作用于内边距盒，圆角取内缘半径）。</summary>
-    void ClipToPaddingBox(RenderBox b)
+    static bool ClipsScrollContent(Element e, ComputedStyle style) =>
+        style.Display != CssDisplay.Contents && (ClipsOverflow(style) || (e.Parent is null && e._scroll is { HasStretch: true }));
+
+    Matrix3x2 ClipToPaddingBox(RenderBox b)
     {
+        if (b.Element.Parent is null && b.Element._scroll is { HasStretch: true } rootScroll)
+        {
+            var viewport = ScrollViewportRect(b.Element);
+            _dc?.ClipRect(viewport);
+            _hitClip = _hitClip.Intersect(viewport);
+            return StretchContent(rootScroll, viewport);
+        }
         var s = b.Style!;
         var outer = BoxPainter.OuterShape(s, b.Border);
         var inner = BoxPainter.InnerShape(outer, BoxPainter.GetBorderWidths(s, _scale));
@@ -3657,6 +3698,7 @@ public sealed partial class RenderPipeline
         _hitClip = _hitClip.Intersect(inner.Rect);
         if (_hitClip.IsEmpty) _hitClip = default;
         if (!inner.IsRect) _hitClipShape = inner;
+        return b.Element._scroll is { HasStretch: true } c ? StretchContent(c, inner.Rect) : Matrix3x2.Identity;
     }
 
     /// <summary>
@@ -3680,7 +3722,7 @@ public sealed partial class RenderPipeline
     /// </summary>
     bool HasClipChain(RenderBox item)
     {
-        if (!_treeHasOverflowClip) return false;
+        if (!_treeHasOverflowClip && _root?.RootElement._scroll is not { HasStretch: true }) return false;
         var scope = _clipScope;
         var cur = item.Element;
         while (true)
@@ -3697,7 +3739,7 @@ public sealed partial class RenderPipeline
                 }
             }
             if (next is null) return false;
-            if (next.Render is { HasBox: true, Style: { } nextStyle } && ClipsOverflow(nextStyle) && nextStyle.Display != CssDisplay.Contents)
+            if (next.Render is { HasBox: true, Style: { } nextStyle } && ClipsScrollContent(next, nextStyle))
                 return true;
             if (ReferenceEquals(next, scope)) return false;
             cur = next;
@@ -3728,7 +3770,7 @@ public sealed partial class RenderPipeline
                 }
             }
             if (next is null) break;
-            if (next.Render is { HasBox: true, Style: { } nextStyle } && ClipsOverflow(nextStyle) && nextStyle.Display != CssDisplay.Contents)
+            if (next.Render is { HasBox: true, Style: { } nextStyle } && ClipsScrollContent(next, nextStyle))
                 chain.Add(next);
             if (ReferenceEquals(next, scope)) break;
             cur = next;
@@ -3896,9 +3938,11 @@ public sealed partial class RenderPipeline
     /// 点（根空间）是否命中表项：先经表项所在空间链的逆变换与各层裁剪（含 clip-path），再在表项空间中检查形状与裁剪。
     /// 调用前 <see cref="_hitQuery"/> 要为本次查询递增（空间按它缓存变换后的点）。
     /// </summary>
-    bool HitsEntry(in HitEntry h, Point p)
+    bool HitsEntry(in HitEntry h, Point p) => HitsEntry(in h, p, out _);
+
+    bool HitsEntry(in HitEntry h, Point p, out Point local)
     {
-        var local = p;
+        local = p;
         if (h.Space is { } space && !PassesSpaces(space, p, out local)) return false;
         if (!h.ShapeRect.Contains(local)) return false;
         ref readonly var clip = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hitClips)[h.ClipIndex];
