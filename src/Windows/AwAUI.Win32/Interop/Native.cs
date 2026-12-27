@@ -49,6 +49,7 @@ internal static unsafe class User32
     public static extern int EnumDisplayMonitors(IntPtr hdc, RECT* clip, MonitorEnumProc callback, IntPtr data);
     [DllImport(Lib, ExactSpelling = true)] public static extern int GetSystemMetrics(int index);
     [DllImport(Lib, ExactSpelling = true)] public static extern IntPtr LoadIconW(IntPtr instance, IntPtr iconName);
+    [DllImport(Lib, ExactSpelling = true)] public static extern IntPtr LoadImageW(IntPtr instance, IntPtr name, uint type, int cx, int cy, uint fuLoad);
     [DllImport(Lib, ExactSpelling = true)]
     public static extern IntPtr CreateIconIndirect(ICONINFO* iconInfo);
     [DllImport(Lib, ExactSpelling = true)] public static extern int DestroyIcon(IntPtr icon);
@@ -380,6 +381,9 @@ internal static class Const
     public const int MDT_EFFECTIVE_DPI = 0;
 
     public const int IDI_APPLICATION = 32512;
+    public const uint IMAGE_ICON = 1;
+    public const uint LR_DEFAULTCOLOR = 0x0000;
+    public const uint LR_SHARED = 0x8000;
     public const int ICON_SMALL = 0;
     public const int ICON_BIG = 1;
 

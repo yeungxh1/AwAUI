@@ -680,6 +680,16 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
         DestroyIcons(oldBig, oldSmall);
     }
 
+    /// <summary>窗口首次显示或从隐藏恢复时重发 WM_SETICON，通知 Windows 11 任务栏外壳同步刷新图标。</summary>
+    void ReapplyWindowIcons()
+    {
+        if (_hwnd == IntPtr.Zero) return;
+        if (_windowIconBig != IntPtr.Zero)
+            User32.SendMessageW(_hwnd, WM_SETICON, new IntPtr(ICON_BIG), _windowIconBig);
+        if (_windowIconSmall != IntPtr.Zero)
+            User32.SendMessageW(_hwnd, WM_SETICON, new IntPtr(ICON_SMALL), _windowIconSmall);
+    }
+
     static void DestroyIcons(IntPtr bigIcon, IntPtr smallIcon)
     {
         if (bigIcon != IntPtr.Zero) User32.DestroyIcon(bigIcon);
@@ -735,15 +745,27 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
         for (int row = 0; row < height; row++)
         {
             int srcRow = (height - 1 - row) * width * 4;
-            int maskRow = row * maskStride;
+            // CreateDIBSection (biHeight > 0) 为自下而上，但 Gdi32.SetBitmapBits 写入 1 位 AND 掩码按自上而下行序解释。
+            int maskRow = (height - 1 - row) * maskStride;
             for (int x = 0; x < width; x++)
             {
                 int s = srcRow + x * 4;
-                *dst++ = rgba[s + 2]; // B
-                *dst++ = rgba[s + 1]; // G
-                *dst++ = rgba[s];     // R
-                *dst++ = rgba[s + 3]; // A
-                if (rgba[s + 3] == 0) maskBits[maskRow + (x >> 3)] |= (byte)(0x80 >> (x & 7));
+                byte a = rgba[s + 3];
+                if (a == 0)
+                {
+                    *dst++ = 0;
+                    *dst++ = 0;
+                    *dst++ = 0;
+                    *dst++ = 0;
+                    maskBits[maskRow + (x >> 3)] |= (byte)(0x80 >> (x & 7));
+                }
+                else
+                {
+                    *dst++ = rgba[s + 2]; // B
+                    *dst++ = rgba[s + 1]; // G
+                    *dst++ = rgba[s];     // R
+                    *dst++ = a;           // A
+                }
             }
         }
 
@@ -1016,6 +1038,7 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
             {
                 _visible = true;
                 User32.ShowWindow(_hwnd, _showActivated ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
+                ReapplyWindowIcons();
             }
             else if (User32.IsIconic(_hwnd) != 0)
             {
@@ -1041,6 +1064,7 @@ public sealed unsafe class Win32Window : WindowImpl, IWindowChrome
             };
             User32.ShowWindow(_hwnd, command);
         }
+        ReapplyWindowIcons();
 
         // 模态：显示期间所有者不接受输入（design/04、design/35）。
         // 高层 Window.ShowDialogAsync 已由 ModalStackCoordinator 调用过 SetModalBlocked(true)，此处避免重复计数；

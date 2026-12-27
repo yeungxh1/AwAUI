@@ -130,9 +130,10 @@ public sealed unsafe class Win32Platform : PlatformBackend, IDisposable
                 Win32AccessibilityBridge.EnsureUiaInitialized();
 
             s_moduleInstance = Kernel32.GetModuleHandleW(null);
-            var appIcon = User32.LoadIconW(IntPtr.Zero, new IntPtr(IDI_APPLICATION));
-            s_windowClass = RegisterClass(s_moduleInstance, WindowClassName, CS_HREDRAW | CS_VREDRAW, User32.LoadCursorW(IntPtr.Zero, new IntPtr(IDC_ARROW)), appIcon);
-            s_messageClass = RegisterClass(s_moduleInstance, MessageClassName, 0, IntPtr.Zero, IntPtr.Zero);
+            var appIcon = LoadExecutableIcon(small: false);
+            var appIconSmall = LoadExecutableIcon(small: true);
+            s_windowClass = RegisterClass(s_moduleInstance, WindowClassName, CS_HREDRAW | CS_VREDRAW, User32.LoadCursorW(IntPtr.Zero, new IntPtr(IDC_ARROW)), appIcon, appIconSmall);
+            s_messageClass = RegisterClass(s_moduleInstance, MessageClassName, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             s_taskbarCreatedMessage = RegisterTaskbarCreatedMessage();
             s_processInitialized = true;
         }
@@ -652,7 +653,36 @@ public sealed unsafe class Win32Platform : PlatformBackend, IDisposable
         return User32.DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    static ushort RegisterClass(IntPtr instance, string name, uint style, IntPtr cursor, IntPtr icon)
+    /// <summary>
+    /// 加载当前进程可执行文件内嵌的应用图标（.NET <c>&lt;ApplicationIcon&gt;</c> 默认写入资源 ID <see cref="IDI_APPLICATION"/>），
+    /// 若宿主可执行文件无图标资源则回退系统默认应用图标。返回的共享图标（<see cref="LR_SHARED"/>）不得调用 <c>DestroyIcon</c>。
+    /// </summary>
+    internal static IntPtr LoadExecutableIcon(bool small, uint dpi = 0)
+    {
+        try
+        {
+            uint effectiveDpi = dpi != 0 ? dpi : GetWindowDpi(IntPtr.Zero);
+            int width = GetSystemMetricsForDpi(small ? SM_CXSMICON : SM_CXICON, effectiveDpi);
+            int height = GetSystemMetricsForDpi(small ? SM_CYSMICON : SM_CYICON, effectiveDpi);
+            var module = s_moduleInstance != IntPtr.Zero ? s_moduleInstance : Kernel32.GetModuleHandleW(null);
+            if (module != IntPtr.Zero)
+            {
+                var icon = User32.LoadImageW(module, new IntPtr(IDI_APPLICATION), IMAGE_ICON, width, height, LR_DEFAULTCOLOR | LR_SHARED);
+                if (icon != IntPtr.Zero) return icon;
+                // 部分原生宿主以资源 ID 1 注册应用图标
+                icon = User32.LoadImageW(module, new IntPtr(1), IMAGE_ICON, width, height, LR_DEFAULTCOLOR | LR_SHARED);
+                if (icon != IntPtr.Zero) return icon;
+            }
+            var fallback = User32.LoadImageW(IntPtr.Zero, new IntPtr(IDI_APPLICATION), IMAGE_ICON, width, height, LR_DEFAULTCOLOR | LR_SHARED);
+            return fallback != IntPtr.Zero ? fallback : User32.LoadIconW(IntPtr.Zero, new IntPtr(IDI_APPLICATION));
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return IntPtr.Zero;
+        }
+    }
+
+    static ushort RegisterClass(IntPtr instance, string name, uint style, IntPtr cursor, IntPtr icon, IntPtr smallIcon)
     {
         fixed (char* pName = name)
         {
@@ -665,6 +695,7 @@ public sealed unsafe class Win32Platform : PlatformBackend, IDisposable
                 hIcon = icon,
                 hCursor = cursor,
                 lpszClassName = pName,
+                hIconSm = smallIcon,
             };
             ushort atom = User32.RegisterClassExW(&wc);
             if (atom == 0)

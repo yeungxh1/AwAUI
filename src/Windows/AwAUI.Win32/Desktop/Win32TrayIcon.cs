@@ -130,7 +130,18 @@ internal sealed unsafe class Win32TrayIcon : TrayIcon
     void ApplyIcon(Bitmap? bitmap)
     {
         if (_disposed) return;
-        var icon = bitmap is null ? LoadDefaultIcon() : Win32Window.CreateIcon(bitmap);
+        IntPtr icon;
+        if (bitmap is null)
+        {
+            icon = LoadDefaultIcon();
+        }
+        else
+        {
+            uint dpi = Win32Platform.GetWindowDpi(_hwnd);
+            int smallW = Win32Platform.GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+            int smallH = Win32Platform.GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+            icon = Win32Window.CreateIcon(bitmap, smallW, smallH);
+        }
         if (icon == IntPtr.Zero) return; // 转换 / 加载失败：保留旧图标
         var previous = _hIcon;
         bool previousOwned = _ownsIcon;
@@ -202,11 +213,7 @@ internal sealed unsafe class Win32TrayIcon : TrayIcon
         }
     }
 
-    static IntPtr LoadDefaultIcon()
-    {
-        try { return User32.LoadIconW(IntPtr.Zero, new IntPtr(IDI_APPLICATION)); }
-        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return IntPtr.Zero; }
-    }
+    static IntPtr LoadDefaultIcon() => Win32Platform.LoadExecutableIcon(small: true);
 
     static void CopyText(char* destination, int capacity, string? text)
     {
