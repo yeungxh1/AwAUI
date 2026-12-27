@@ -72,6 +72,19 @@ public class CaretColorTests
     }
 
     [Fact]
+    public void Right_aligned_caret_stays_visible_when_line_height_exceeds_input_height()
+    {
+        // 禁用焦点环，避免它覆盖停在右边缘的插入点。
+        var f = SingleInput("padding: 0; height: 16px; line-height: 24px; text-align: right; outline: none; caret-color: #ff0000;");
+        f.Focus();
+        f.Type("a");
+        f.Frame();
+        var (x, y) = CaretPixel(f.Input());
+        var px = At(f.Pixels(), x, y, 400);
+        Assert.True(px.R > 230 && px.G < 20 && px.B < 20 && px.A == 255, $"expected red caret, got {px}");
+    }
+
+    [Fact]
     public void Currentcolor_follows_element_text_color()
     {
         var f = SingleInput("color: #0080ff; caret-color: currentcolor;");

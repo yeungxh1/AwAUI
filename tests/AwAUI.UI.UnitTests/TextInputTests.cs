@@ -617,6 +617,98 @@ public class TextInputKeyboardTests
         Assert.Equal(0, input.ScrollX);
         Assert.Equal(f.CharX(0), f.Ime.LastCaretRect!.Value.X, 0.5f);
     }
+
+    [Fact]
+    public void Long_placeholder_is_clipped_to_input_padding_box_and_does_not_scroll()
+    {
+        var f = new TextInputFixture(_ => new Div
+        {
+            Style = "background-color: #ffffff; padding: 12px;",
+            Children =
+            {
+                new Input
+                {
+                    Id = "in",
+                    Placeholder = new string('M', 24),
+                    Style = "width: 100px; min-width: 0; padding: 6px 8px; border: 1px solid #000000; color: #000000; background-color: #ffffff;",
+                },
+            },
+        });
+        var input = f.Input();
+        Assert.Equal(0, input.ScrollX);
+        Assert.True(input.States.HasFlag(PseudoStates.PlaceholderShown));
+
+        // The test font paints solid squares. Ink reaches the padding edge, but not past the border.
+        var box = input.BoundingRect;
+        var fb = f.Window.Framebuffer!;
+        int y = (int)box.Center.Y;
+        int right = (int)MathF.Ceiling(box.Right);
+        Assert.NotEqual(Color.White, fb.GetPixel(right - 2, y));
+        for (int x = right; x < fb.Width; x++)
+            Assert.Equal(Color.White, fb.GetPixel(x, y));
+    }
+
+    [Fact]
+    public void Visible_overflow_with_text_ellipsis_keeps_composition_and_editing_scrollable()
+    {
+        var f = TextInputFixture.Simple(css: "input { width: 120px; min-width: 0; text-overflow: ellipsis; }");
+        f.Focus();
+        var input = f.Input();
+        var text = new string('m', 20);
+        f.Ime.Compose(text);
+        f.Frame();
+        Assert.True(input.ScrollX > 0);
+
+        f.Ime.CommitComposition(text);
+        f.Frame();
+        Assert.Equal(text, input.Value);
+        Assert.True(input.ScrollX > 0);
+        f.Key(PhysicalKey.ArrowLeft);
+        Assert.Equal(text.Length - 1, input.SelectionFocus);
+    }
+
+    [Fact]
+    public void Placeholder_shown_text_overflow_ellipsis_truncates_placeholder_and_clears_when_typing()
+    {
+        var f = new TextInputFixture(_ => new Div
+        {
+            Style = "background-color: #ffffff; padding: 12px;",
+            Children =
+            {
+                new Input
+                {
+                    Id = "in",
+                    Placeholder = new string('W', 20),
+                },
+            },
+        }, css: """
+            input { width: 120px; min-width: 0; padding: 4px 8px; border: 1px solid #000000; }
+            input:placeholder-shown { overflow: hidden; text-overflow: ellipsis; }
+            """);
+
+        var input = f.Input();
+        var box = input.Render!;
+        Assert.True(input.States.HasFlag(PseudoStates.PlaceholderShown));
+        Assert.Equal(0, input.ScrollX);
+        Assert.True(box.Paragraph!.Layout.Width <= box.ContentWidth + 1f,
+            $"Expected ellipsized placeholder width ({box.Paragraph.Layout.Width}) <= content width ({box.ContentWidth})");
+
+        // Typing clears :placeholder-shown so entered text is not truncated and scrolls horizontally.
+        f.Focus();
+        f.Window.TypeText(new string('m', 20));
+        f.Frame();
+        Assert.False(input.States.HasFlag(PseudoStates.PlaceholderShown));
+        Assert.True(box.Paragraph!.Layout.Width > box.ContentWidth + 20f);
+        Assert.True(input.ScrollX > 0);
+
+        // Clearing value restores :placeholder-shown ellipsis and resets scroll.
+        f.Key(PhysicalKey.KeyA, Shortcuts.PrimaryModifier);
+        f.Key(PhysicalKey.Backspace);
+        f.Frame();
+        Assert.True(input.States.HasFlag(PseudoStates.PlaceholderShown));
+        Assert.Equal(0, input.ScrollX);
+        Assert.True(box.Paragraph!.Layout.Width <= box.ContentWidth + 1f);
+    }
 }
 
 [Collection(nameof(ShortcutConventionsCollection))]

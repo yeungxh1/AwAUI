@@ -121,7 +121,9 @@ public sealed partial class RenderPipeline
 
         // 水平滚动：只在文本超出内容盒时出现，使插入点保持在可见范围内（滚动量只在需要时变化，重复计算结果不变）
         float contentW = b.ContentWidth;
-        float textW = hasText ? tl.Width : 0;
+        // 占位文本也需要裁剪，但只有实际输入和预编辑文本参与水平滚动。
+        float paintedW = para.IsEmpty ? 0 : tl.Width;
+        float textW = hasText ? paintedW : 0;
         float scroll = input.ScrollX;
         if (textW <= contentW) scroll = 0;
         else
@@ -155,7 +157,7 @@ public sealed partial class RenderPipeline
         // 垂直居中按未对齐的内容盒上沿（Fraction：相对未对齐边框盒的内缩）计算后再对齐
         else localY = Snap(g.Fraction + Math.Max(0, (b.ContentHeight - tl.Height) / 2));
         var local = new Point(g.ContentX - Snap(scroll), localY);
-        bool clip = clipsHeight || scroll > 0 || textW > contentW + 0.5f;
+        bool clip = clipsHeight || scroll > 0 || paintedW > contentW + 0.5f;
         if (clip)
         {
             dc.Save();
