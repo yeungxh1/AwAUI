@@ -1354,18 +1354,47 @@ internal sealed class ScrollManager
     internal bool IsPointerActive(long pointerId) =>
         (_thumbDrag is not null && _thumbPointer == pointerId) || (_touch is { } t && t.PointerId == pointerId);
 
-    /// <summary>独占该指针的滚动条或已锁定的触摸滚动；尚未越过触摸容差时不捕获。</summary>
-    internal ScrollController? GetPointerCapture(long pointerId) =>
-        _thumbDrag is not null && _thumbPointer == pointerId ? _thumbDrag :
-        _touch is { } t && t.PointerId == pointerId ? t.Controller : null;
+    /// <summary>指定指针已被滚动条拖动或已锁定的触摸滚动独占消费，后续 Move/Up/Cancel 无需整树命中测试。</summary>
+    internal bool IsPointerCapturingScroll(long pointerId) =>
+        (_thumbDrag is not null && _thumbPointer == pointerId) || (_touch is { Controller: not null } t && t.PointerId == pointerId);
+
+    /// <summary>返回当前独占捕获指定指针的滚动容器元素（用于模态层子树归属判断）。</summary>
+    internal Element? GetPointerCapturingElement(long pointerId)
+    {
+        if (_thumbDrag is { } td && _thumbPointer == pointerId) return td._element;
+        if (_touch is { Controller: { } c } t && t.PointerId == pointerId) return c._element;
+        return null;
+    }
+
+    /// <summary>
+    /// 强制结束指定指针的滚动条拖动或触摸跟踪（例如中途被更高的模态层屏蔽）。
+    /// 返回 true 表示该指针原本处于滚动独占状态（滚动条拖动或已锁定触摸滚动）；触摸滚动按取消处理，不启动惯性。
+    /// </summary>
+    internal bool CancelPointer(long pointerId)
+    {
+        if (_thumbDrag is not null && _thumbPointer == pointerId)
+        {
+            EndThumbDrag();
+            return true;
+        }
+        if (_touch is { } t && t.PointerId == pointerId)
+        {
+            _touch = null;
+            if (t.Controller is { } c)
+            {
+                EndDrag(t, c, cancelled: true);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
 
     /// <summary>
     /// 指针事件的预处理：滚动条上的按下 / 拖动、触摸拖动滚动（越过触摸容差后取消点击）。返回 true 表示事件被滚动系统消费，不再派发给元素。
     /// </summary>
-    public bool PreviewPointer(in RawPointerEvent raw, Element? hit, bool blocked)
+    public bool PreviewPointer(in RawPointerEvent raw, Element? hit)
     {
-        // 拖动中可能弹出新的模态层。屏蔽后只允许结束已有的跟踪，不移动内容或启动惯性。
-        if (blocked && raw.Type is not (RawPointerEventType.Up or RawPointerEventType.Cancel)) return false;
         if (_thumbDrag is { } td && raw.PointerId == _thumbPointer)
         {
             switch (raw.Type)
@@ -1406,7 +1435,7 @@ internal sealed class ScrollManager
                     if (t.Controller is { } c)
                     {
                         t.Tracker.AddSample(raw.Timestamp, raw.Position);
-                        EndDrag(t, c, blocked || raw.Type == RawPointerEventType.Cancel);
+                        EndDrag(t, c, raw.Type == RawPointerEventType.Cancel);
                         return true;
                     }
                 }
@@ -1720,8 +1749,11 @@ internal sealed class ScrollManager
         if (c is null) return;
         c._scrollbarPressed = 0;
         c._lastActivity = Now;
-        _p.InvalidateScrollbars(c);
-        Activate(c);
+        if (c._element is { IsAttached: true })
+        {
+            _p.InvalidateScrollbars(c);
+            Activate(c);
+        }
     }
 
     ScrollController? _hovered;
@@ -1783,7 +1815,11 @@ internal sealed class ScrollManager
             }
             _touch = null;
         }
-        if (_thumbDrag?._element is { } te && removed.IsInclusiveAncestorOf(te)) _thumbDrag = null;
+        if (_thumbDrag?._element is { } te && removed.IsInclusiveAncestorOf(te))
+        {
+            _thumbDrag._scrollbarPressed = 0;
+            _thumbDrag = null;
+        }
         if (_latched?._element is { } le && removed.IsInclusiveAncestorOf(le)) ClearLatch();
         if (_hovered?._element is { } he && removed.IsInclusiveAncestorOf(he)) _hovered = null;
         if (_lastPointerScope is { } ps && removed.IsInclusiveAncestorOf(ps)) _lastPointerScope = null;
