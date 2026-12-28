@@ -508,6 +508,73 @@ public class ScrollInputTests
         Assert.Equal(FullRaster(host), Pixels(window));
     }
 
+    [Theory]
+    [InlineData(ScrollbarStyle.Classic, RawPointerEventType.Up)]
+    [InlineData(ScrollbarStyle.Overlay, RawPointerEventType.Cancel)]
+    public void Modal_scrollbar_capture_follows_the_pointer_outside_and_releases_for_the_next_click(
+        ScrollbarStyle style, RawPointerEventType release)
+    {
+        int clicks = 0;
+        var (host, window, _) = Create(new ListApp { OnRowClick = _ => clicks++ },
+            css: ScrollSupport.Css + ".row { width: 600px; }", smooth: false);
+        host.Pipeline.ScrollbarStyle = style;
+        host.RunFrame();
+        var scroller = host.Root.RootElement.ById("scroller");
+        using var modal = host.Root.DisableOutsidePointerEvents(scroller);
+        var c = scroller.ScrollController;
+        var rect = scroller.BoundingRect;
+        var thumb = new Point(rect.Left + 20, rect.Bottom - 7);
+        var outside = thumb + new Point(55, 30);
+        Pointer(window, RawPointerEventType.Down, thumb, changed: PointerButtons.Left, buttons: PointerButtons.Left);
+        Assert.True(c.IsScrolling);
+        Pointer(window, RawPointerEventType.Move, outside, buttons: PointerButtons.Left);
+        Pointer(window, release, outside, changed: PointerButtons.Left);
+        Assert.False(c.IsScrolling);
+        Assert.True(c.OffsetX > 0);
+        host.RunFrame();
+        Pointer(window, RawPointerEventType.Down, Inside, changed: PointerButtons.Left, buttons: PointerButtons.Left);
+        Pointer(window, RawPointerEventType.Up, Inside, changed: PointerButtons.Left);
+        Assert.Equal(1, clicks);
+    }
+
+    [Fact]
+    public void Modal_touch_scroll_keeps_receiving_moves_and_cancel_after_locking()
+    {
+        var (host, window, _) = Create(new ListApp());
+        var scroller = host.Root.RootElement.ById("scroller");
+        using var modal = host.Root.DisableOutsidePointerEvents(scroller);
+        var c = scroller.ScrollController;
+        Pointer(window, RawPointerEventType.Down, Inside, PointerType.Touch, 5, PointerButtons.Left, PointerButtons.Left);
+        Pointer(window, RawPointerEventType.Move, new Point(100, 70), PointerType.Touch, 5, buttons: PointerButtons.Left, ms: 20);
+        Assert.True(c.IsScrolling);
+        Pointer(window, RawPointerEventType.Move, new Point(100, 40), PointerType.Touch, 5, buttons: PointerButtons.Left, ms: 40);
+        Pointer(window, RawPointerEventType.Cancel, new Point(100, 40), PointerType.Touch, 5, ms: 60);
+        Assert.False(c.IsScrolling);
+        Assert.True(c.OffsetY > 0);
+    }
+
+    [Fact]
+    public void Modal_opened_over_an_active_scrollbar_blocks_motion_but_does_not_strand_the_capture()
+    {
+        var (host, window, _) = Create(new ListApp());
+        var scroller = host.Root.RootElement.ById("scroller");
+        var c = scroller.ScrollController;
+        var rect = scroller.BoundingRect;
+        var thumb = new Point(rect.Right - 6, rect.Top + 10);
+        Pointer(window, RawPointerEventType.Down, thumb, changed: PointerButtons.Left, buttons: PointerButtons.Left);
+        Assert.True(c.IsScrolling);
+        using var modal = host.Root.DisableOutsidePointerEvents(scroller.ById("row-0"));
+        var end = thumb + new Point(0, 40);
+        Pointer(window, RawPointerEventType.Move, end, buttons: PointerButtons.Left);
+        Pointer(window, RawPointerEventType.Up, end, changed: PointerButtons.Left);
+        Assert.False(c.IsScrolling);
+        Assert.Equal(0, c.OffsetY);
+        Pointer(window, RawPointerEventType.Down, end, changed: PointerButtons.Left, buttons: PointerButtons.Left);
+        Assert.False(c.IsScrolling);
+        Pointer(window, RawPointerEventType.Up, end, changed: PointerButtons.Left);
+        Assert.Equal(0, c.OffsetY);
+    }
+
     [Fact]
     public void Classic_scrollbar_thumb_drag_and_track_click_scroll_the_content()
     {
