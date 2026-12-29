@@ -179,6 +179,8 @@ public class DependencyRulesTests
             "AwAUI.Graphics.ISoftwareRasterTimingSink",
             // 字体可选能力：原生字形后端按原始文件与集合索引重建同一字型
             "AwAUI.Graphics.Text.IFontFileSource",
+            // Issue #305：平台提供的单调时间源与定时回调契约，经 GetFeature/GetService 查询
+            "AwAUI.Platform.IPlatformClock",
         };
         var asm = Assembly.Load(name);
         var unexpected = asm.GetExportedTypes()
