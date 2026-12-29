@@ -149,6 +149,14 @@ public abstract class Component : Node
         set { if (_live is { } l) l.BuiltFrame = value; else if (value != -1) EnsureLive().BuiltFrame = value; }
     }
 
+    internal long _layoutBuiltRound
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _live?.LayoutBuiltRound ?? 0;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        set { if (_live is { } l) l.LayoutBuiltRound = value; else if (value != 0) EnsureLive().LayoutBuiltRound = value; }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ComponentObserver EnsureLive() => _live ??= new ComponentObserver(this);
 
@@ -1223,6 +1231,11 @@ public abstract class Component : Node
         live.EffectCursor = 0;
         try
         {
+            if (HotReload.HotReloadFeature.IsEnabled
+                && HotReload.HotReloadRegistry.TryGetBuildOverride(this, out var __awHrBuild))
+            {
+                return __awHrBuild!(this);
+            }
             return Build();
         }
         finally
@@ -1361,6 +1374,7 @@ internal sealed class ComponentObserver : ReactiveCell
     public object? InjectedTracked;
     public long QueueSeq;
     public long BuiltFrame = -1;
+    public long LayoutBuiltRound;
     public int Depth;
     public int EffectCursor;
     public int BuildSeq;

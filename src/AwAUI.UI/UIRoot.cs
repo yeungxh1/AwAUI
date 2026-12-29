@@ -267,7 +267,10 @@ public sealed class UIRoot
             if (!_clockSet)
             {
                 _clockSet = true;
-                if (_dispatcher is not null) _clock = new FrameUIClock(this, UIClock.CreateSystem(_dispatcher));
+                if (Host?.Window.GetFeature<IPlatformClock>() is { } platformClock)
+                    _clock = new FrameUIClock(this, UIClock.FromPlatform(platformClock));
+                else if (_dispatcher is not null)
+                    _clock = new FrameUIClock(this, UIClock.CreateSystem(_dispatcher));
             }
             return _clock;
         }
@@ -575,9 +578,17 @@ public sealed class UIRoot
         StableSortByDepth(requested);
         try
         {
-            foreach (var component in requested)
-                if (component._mounted && !component._unmounting)
-                    _reconciler.RebuildStandalone(component);
+            _reconciler.BeginLayoutRebuildRound();
+            try
+            {
+                foreach (var component in requested)
+                    if (component._mounted && !component._unmounting && !_reconciler.WasBuiltInCurrentLayoutRound(component))
+                        _reconciler.RebuildStandalone(component);
+            }
+            finally
+            {
+                _reconciler.EndLayoutRebuildRound();
+            }
             Commit();
             if (_deferred.Count > 0) FinishDeferred();
             FocusManager.FlushRemovedFocus();

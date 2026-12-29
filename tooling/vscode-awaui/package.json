@@ -100,8 +100,22 @@
         "icon": "$(flame)"
       },
       {
+        "command": "awaui.hotReloadConnectRemote",
+        "title": "AwAUI: Connect Remote Hot Reload (Android / Mobile)",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "awaui.hotReloadDisconnectRemote",
+        "title": "AwAUI: Disconnect Remote Hot Reload",
+        "icon": "$(debug-disconnect)"
+      },
+      {
         "command": "awaui.restartServer",
         "title": "AwAUI: Restart Language Server"
+      },
+      {
+        "command": "awaui.toggleComment",
+        "title": "AwAUI: Toggle Comment"
       }
     ],
     "menus": {
@@ -112,7 +126,7 @@
           "group": "navigation"
         },
         {
-          "when": "inDebugMode && (resourceLangId == awaui || resourceLangId == css || resourceLangId == csharp)",
+          "when": "(inDebugMode || awaui.remoteHotReloadConnected) && (resourceLangId == awaui || resourceLangId == css || resourceLangId == csharp)",
           "command": "awaui.hotReloadApply",
           "group": "navigation"
         }
@@ -129,7 +143,13 @@
         "command": "awaui.hotReloadApply",
         "key": "alt+f10",
         "mac": "cmd+alt+r",
-        "when": "inDebugMode && (editorLangId == awaui || editorLangId == css || editorLangId == csharp)"
+        "when": "(inDebugMode || awaui.remoteHotReloadConnected) && (editorLangId == awaui || editorLangId == css || editorLangId == csharp)"
+      },
+      {
+        "command": "awaui.toggleComment",
+        "key": "ctrl+/",
+        "mac": "cmd+/",
+        "when": "editorTextFocus && !editorReadonly && editorLangId == awaui"
       }
     ],
     "configuration": {
