@@ -638,12 +638,14 @@ public sealed class AwAuiLanguageService
         return RoslynIntelliSense.Rename(doc, offset, newName);
     }
 
-    public IReadOnlyList<LspTextEdit> FormatDocument(string uri, int tabSize = 2, bool insertSpaces = true)
+    public IReadOnlyList<LspTextEdit> FormatDocument(string uri, int tabSize = 4, bool insertSpaces = true)
     {
         if (!TryGetDocument(uri, out ProjectedDocument? doc) || doc is null)
             return Array.Empty<LspTextEdit>();
 
-        if (!MarkupFormatter.TryFormat(doc.Compilation.Analysis.Tree, out string formatted)
+        string newLine = doc.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var formatOptions = new MarkupFormatOptions(tabSize > 0 ? tabSize : 4, !insertSpaces, newLine);
+        if (!MarkupFormatter.TryFormat(doc.Compilation.Analysis.Tree, formatOptions, out string formatted)
             || string.Equals(formatted, doc.Text, StringComparison.Ordinal))
         {
             return Array.Empty<LspTextEdit>();
@@ -882,6 +884,27 @@ public sealed class AwAuiLanguageService
                     Edit: new LspWorkspaceEdit(new Dictionary<string, IReadOnlyList<LspTextEdit>>
                     {
                         [uri] = new[] { new LspTextEdit(new LspRange(insertPos, insertPos), " @key=\"item\"") },
+                    }),
+                    IsPreferred: true));
+            }
+            else if (FindFragmentAt(doc.Compilation.Analysis.Tree.Root, d.Span.Start) is { EndTagSpan: TextSpan endTagSpan } frag)
+            {
+                LspRange startRange = new(
+                    SourceMapper.OffsetToPosition(source, frag.StartTagSpan.Start),
+                    SourceMapper.OffsetToPosition(source, frag.StartTagSpan.End));
+                LspRange endRange = new(
+                    SourceMapper.OffsetToPosition(source, endTagSpan.Start),
+                    SourceMapper.OffsetToPosition(source, endTagSpan.End));
+                actions.Add(new LspCodeAction(
+                    Title: "AwAUI: Convert <> to <Fragment @key=\"...\">",
+                    Kind: "quickfix",
+                    Edit: new LspWorkspaceEdit(new Dictionary<string, IReadOnlyList<LspTextEdit>>
+                    {
+                        [uri] = new[]
+                        {
+                            new LspTextEdit(startRange, "<Fragment @key=\"item\">"),
+                            new LspTextEdit(endRange, "</Fragment>"),
+                        },
                     }),
                     IsPreferred: true));
             }
@@ -1835,6 +1858,27 @@ public sealed class AwAuiLanguageService
                 found = el;
             }
         });
+        return found;
+    }
+
+    static FragmentSyntax? FindFragmentAt(DocumentSyntax root, int offset)
+    {
+        FragmentSyntax? found = null;
+        void Walk(IEnumerable<SyntaxNode> nodes)
+        {
+            foreach (var node in nodes)
+            {
+                if (found is not null) return;
+                if (node is FragmentSyntax fr
+                    && offset >= fr.StartTagSpan.Start && offset <= fr.StartTagSpan.End)
+                {
+                    found = fr;
+                    return;
+                }
+                Walk(node.ChildNodes());
+            }
+        }
+        Walk(root.Items);
         return found;
     }
 

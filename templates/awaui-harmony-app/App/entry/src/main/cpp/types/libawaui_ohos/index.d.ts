@@ -68,7 +68,8 @@ export interface HostHandlers {
   openFiles: (title: string, filters: string, allowMultiple: boolean) => void;
   saveFile: (title: string, suggestedName: string, filters: string) => void;
   openFolder: (title: string) => void;
-  share: (title: string, text: string, uri: string, filePath: string) => void;
+  /** 可选：未提供时 NAPI 自动将 OhosHostCallbacks.Share 置空，C# IShareService.IsSupported 为 false（纯 OpenHarmony 宿主可移除 @hms.collaboration.systemShare）。 */
+  share?: (title: string, text: string, uri: string, filePath: string) => void;
   startDragDrop: (text: string, html: string, filesNewline: string, allowedEffects: number) => boolean;
   attachNativeView: (handle: number, tag: string) => void;
   commitNativeViewLayouts: (batch: Array<NativeViewSlotLayout>) => void;
@@ -90,6 +91,8 @@ export interface HostHandlers {
 }
 
 export const setDensity: (density: number) => void;
+/** 设置渲染区（XComponent）左上角在物理屏幕中的绝对原点（px），用于 IME 光标与无障碍屏幕矩形换算。 */
+export const setSurfaceScreenOrigin: (originXPx: number, originYPx: number) => void;
 export const registerHostHandlers: (handlers: HostHandlers) => void;
 export const notifySafeArea: (leftPx: number, topPx: number, rightPx: number, bottomPx: number, keyboardHeightPx: number) => void;
 export const notifyLifecycle: (state: number) => void;
