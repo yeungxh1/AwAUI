@@ -141,6 +141,8 @@ public class DependencyRulesTests
             "AwAUI.Platform.IReducedMotionPreference",
             // design/04「平台偏好」：系统浅色 / 深色外观，同样经 GetFeature<T>() 查询
             "AwAUI.Platform.IAppearancePreference",
+            // #305：CSS 动画与定时器通过 GetFeature<T>() 查询的可选时钟，契约由下方测试限定。
+            "AwAUI.Platform.IPlatformClock",
             // design/04「窗口装饰」：自绘标题栏的窗口动作（拖动 / 最小化 / 最大化），经 GetFeature<T>() 查询
             "AwAUI.Platform.IWindowChrome",
             // design/04「生命周期」：平台 → 框架的可选回调，用 Events as 查询；不能改 IWindowEvents，
@@ -152,6 +154,8 @@ public class DependencyRulesTests
             "AwAUI.Platform.IWindowMemoryPressureEvents",
             // design/04「拖放」：窗口作为拖放目标的可选回调，同样用 Events as 查询
             "AwAUI.Platform.IWindowDragDropEvents",
+            // 浏览器原生粘贴：通过 Events as 查询的可选回调，不给现有 IWindowEvents 实现增加成员。
+            "AwAUI.Platform.IWindowClipboardEvents",
             // design/21、B9：桌面 / 平板原生触控板高级手势（捏合 / 旋转 / 轻扫 / 智能缩放）的可选回调，同样用 Events as 查询
             "AwAUI.Platform.IWindowGestureEvents",
             // design/24：移动端系统服务能力契约（返回键、触觉、分享、外部唤起、系统栏），经 GetService/GetFeature 查询
@@ -189,6 +193,36 @@ public class DependencyRulesTests
             .ToArray();
         Assert.True(unexpected.Length == 0,
             $"New public interfaces need review (prefer abstract classes): {string.Join(", ", unexpected)}");
+    }
+
+    [Fact]
+    public void Native_paste_is_an_optional_single_callback()
+    {
+        var events = typeof(AwAUI.Platform.IWindowClipboardEvents);
+        Assert.Empty(events.GetInterfaces());
+        Assert.False(events.IsAssignableFrom(typeof(AwAUI.Platform.IWindowEvents)));
+        var paste = Assert.Single(events.GetMethods());
+        Assert.Equal("OnPaste", paste.Name);
+        Assert.Equal(typeof(bool), paste.ReturnType);
+        Assert.Equal(new[] { typeof(string), typeof(IReadOnlyList<AwAUI.Platform.StorageFile>) },
+            paste.GetParameters().Select(p => p.ParameterType));
+    }
+
+    [Fact]
+    public void Platform_clock_is_a_read_only_time_source_with_one_scheduling_method()
+    {
+        var clock = typeof(AwAUI.Platform.IPlatformClock);
+        Assert.True(clock.IsInterface);
+        Assert.Empty(clock.GetInterfaces());
+        var now = Assert.Single(clock.GetProperties());
+        Assert.Equal("Now", now.Name);
+        Assert.Equal(typeof(TimeSpan), now.PropertyType);
+        Assert.True(now.CanRead);
+        Assert.False(now.CanWrite);
+        var schedule = Assert.Single(clock.GetMethods(), m => m != now.GetMethod);
+        Assert.Equal("Schedule", schedule.Name);
+        Assert.Equal(typeof(IDisposable), schedule.ReturnType);
+        Assert.Equal(new[] { typeof(TimeSpan), typeof(Action) }, schedule.GetParameters().Select(p => p.ParameterType));
     }
 
     [Theory]

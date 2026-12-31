@@ -521,6 +521,7 @@ internal sealed class TreeView : Component
     protected override Node Build()
     {
         _ = _m.TreeRevision.Value;
+        _ = _m.TreeScrollRevision.Value;
         _m.ApplyPendingTreeClamp();
         var rows = _m.Tree.Rows;
         const float rh = InspectorModel.RowHeight;
@@ -636,6 +637,16 @@ internal sealed class TreeView : Component
 
     internal static string Clip(string s, int max)
     {
+        // 快速路径：短文本且不含控制字符时零分配直接返回原字符串
+        if (s.Length <= max)
+        {
+            bool clean = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (char.IsControl(s[i])) { clean = false; break; }
+            }
+            if (clean) return s;
+        }
         // 控制字符（换行等）显示成空格，避免一行变多行
         var sb = new StringBuilder(Math.Min(s.Length, max + 1));
         foreach (char c in s)
@@ -991,12 +1002,18 @@ internal sealed class StylesView : Component
         var cls = "dt-decl" + (d.Disabled || d.Status == "inactive" ? " off" : "") + (bad ? " bad" : "");
         var parts = new NodeList();
         if (b.Editable && !b.Inherited)
-            parts.Add(new Div
+        {
+            var check = new Div
             {
                 Class = d.Disabled ? "dt-check" : "dt-check on",
+                Role = AwAUI.UI.Role.CheckBox,
+                AriaLabel = (d.Disabled ? "Enable " : "Disable ") + d.Name,
                 OnClick = _ => _m.ToggleDeclaration(b, i),
                 Children = d.Disabled ? [] : [new AwAUI.UI.Svg(DevToolsIcons.CheckWhite) { Width = 10, Height = 10 }],
-            });
+            };
+            check.Attributes["aria-checked"] = d.Disabled ? "false" : "true";
+            parts.Add(check);
+        }
         else parts.Add(new Div { Style = "width:19px;flex-shrink:0" });
 
         var text = new NodeList
@@ -1018,11 +1035,12 @@ internal sealed class StylesView : Component
             text.Add(value);
         }
         if (!editing) text.Add(new UIText { Class = "dt-colon", Children = [";"] });
-        if (overridden) text.Add(new Div { Class = "dt-strike", Style = "left:0;right:0" });
+        if (!editing && (overridden || d.Disabled)) text.Add(new Div { Class = "dt-strike", Style = "left:0;right:0" });
         parts.Add(new Div { Style = "position:relative;display:flex;align-items:center", Children = text });
         if (bad) parts.Add(new UIText { Class = "dt-warn", Children = [d.Status + (d.Reason is { } r ? ": " + TreeView.Clip(r, 80) : "")] });
         var div = new Div { Key = d.Name + "#" + i.ToString(CultureInfo.InvariantCulture), Class = cls, Children = parts };
         div.Attributes["data-decl"] = d.Name;
+        if (d.Disabled) div.Attributes["data-disabled"] = "true";
         return div;
     }
 
@@ -1213,7 +1231,6 @@ internal sealed class EditBox : Component
                     e.PreventDefault();
                     _suppressBlurCommit = true;
                     ApplySuggestion(name);
-                    _suppressBlurCommit = false;
                 },
                 Children = [new UIText { Children = [name] }],
             };
@@ -1756,10 +1773,10 @@ internal sealed class ComponentsView : Component
 
     static string FormatSource(AwAUI.Diagnostics.Inspection.SourceLocation src)
     {
-        if (src.Line <= 0) return src.FilePath;
+        if (src.Line <= 0) return src.File;
         return src.Column > 0
-            ? src.FilePath + ":" + src.Line.ToString(CultureInfo.InvariantCulture) + ":" + src.Column.ToString(CultureInfo.InvariantCulture)
-            : src.FilePath + ":" + src.Line.ToString(CultureInfo.InvariantCulture);
+            ? src.File + ":" + src.Line.ToString(CultureInfo.InvariantCulture) + ":" + src.Column.ToString(CultureInfo.InvariantCulture)
+            : src.File + ":" + src.Line.ToString(CultureInfo.InvariantCulture);
     }
 }
 
@@ -1970,7 +1987,7 @@ internal sealed class PerformanceView : Component
         if (_m.ReviewingRecording) content.Add(RecordingNavigation());
         content.Add(FrameChartSection());
         if (_m.DisplayFrame is { } selected && (_m.PinnedFrame != null || _m.LinkEvents))
-            content.Add(new RelatedTimeline(_m, selected));
+            content.Add(new RelatedTimeline(_m, selected) { Key = selected.FrameId });
         content.Add(PhaseBreakdownSection());
 
         return new Div

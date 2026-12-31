@@ -38,7 +38,7 @@ public class SourceMappingTests
         """;
 
     static MarkupCompilation Compile(string text, CSharpEmitOptions? options = null) =>
-        MarkupCompiler.Compile(text, "M.awaui", options ?? new CSharpEmitOptions { EmitLineDirectives = false });
+        MarkupCompiler.Compile(text, "M.awaui", options ?? new CSharpEmitOptions { LineDirectiveMode = LineDirectiveMode.None });
 
     static string SourceText(MarkupCompilation c, TextSpan span) =>
         c.Analysis.Tree.Source.Text.Substring(span.Start, span.Length);
@@ -144,7 +144,7 @@ public class SourceMappingTests
     [Fact]
     public void Emit_source_mappings_can_be_disabled()
     {
-        var c = Compile(RealisticDocument, new CSharpEmitOptions { EmitLineDirectives = false, EmitSourceMappings = false });
+        var c = Compile(RealisticDocument, new CSharpEmitOptions { LineDirectiveMode = LineDirectiveMode.None, EmitSourceMappings = false });
         Assert.Empty(c.SourceMappings);
         Assert.NotEmpty(c.GeneratedCode);
     }
@@ -160,15 +160,10 @@ public class SourceMappingTests
         string actual = CSharpEmitter.Emit(analysis, new CSharpEmitOptions { Namespace = "MyApp" });
         Assert.Equal(expected, actual);
 
-        // EmitLineDirectives 是兼容别名：true → Classic，false → None
-        string byAlias = CSharpEmitter.Emit(analysis, new CSharpEmitOptions { Namespace = "MyApp", EmitLineDirectives = true });
         string byMode = CSharpEmitter.Emit(analysis, new CSharpEmitOptions { Namespace = "MyApp", LineDirectiveMode = LineDirectiveMode.Classic });
-        Assert.Equal(actual, byAlias);
         Assert.Equal(actual, byMode);
-        string none = CSharpEmitter.Emit(analysis, new CSharpEmitOptions { Namespace = "MyApp", EmitLineDirectives = false });
+        string none = CSharpEmitter.Emit(analysis, new CSharpEmitOptions { Namespace = "MyApp", LineDirectiveMode = LineDirectiveMode.None });
         Assert.DoesNotContain("#line ", none);
-        Assert.Equal(none, CSharpEmitter.Emit(analysis,
-            new CSharpEmitOptions { Namespace = "MyApp", LineDirectiveMode = LineDirectiveMode.None }));
     }
 
     [Fact]
@@ -226,13 +221,28 @@ public class SourceMappingTests
     public void Incomplete_member_access_emits_compilable_csharp(string expression, string emitted)
     {
         var c = Compile("<div>" + expression + "</div>",
-            new CSharpEmitOptions { EmitLineDirectives = false, EmitNullableRestore = false });
+            new CSharpEmitOptions { LineDirectiveMode = LineDirectiveMode.None, EmitNullableRestore = false });
         // 悬空的成员访问符被去掉，前缀本身是合法表达式
         Assert.Contains($"Node.From({emitted})", c.GeneratedCode);
         Assert.DoesNotContain($"Node.From({emitted}.)", c.GeneratedCode);
 
         var tree = CSharpSyntaxTree.ParseText(c.GeneratedCode, new CSharpParseOptions(LanguageVersion.CSharp7_3));
         Assert.Empty(tree.GetDiagnostics());
+    }
+
+    [Fact]
+    public void Mixed_string_attribute_expressions_record_bidirectional_source_mappings()
+    {
+        const string source = "<div class=\"card @(isActive ? \"on\" : \"off\")\" title=\"Count: @_clicks\"></div>";
+        var c = Compile(source, new CSharpEmitOptions { LineDirectiveMode = LineDirectiveMode.Enhanced });
+
+        var exprMappings = c.SourceMappings.Where(m => m.Kind == SourceMappingKind.AttributeValueExpression).ToList();
+        Assert.Contains(exprMappings, m =>
+            source.Substring(m.AwauiSpan.Start, m.AwauiSpan.Length) == "isActive ? \"on\" : \"off\""
+            && c.GeneratedCode.Substring(m.GeneratedSpan.Start, m.GeneratedSpan.Length) == "isActive ? \"on\" : \"off\"");
+        Assert.Contains(exprMappings, m =>
+            source.Substring(m.AwauiSpan.Start, m.AwauiSpan.Length) == "_clicks"
+            && c.GeneratedCode.Substring(m.GeneratedSpan.Start, m.GeneratedSpan.Length) == "_clicks");
     }
 
     static ImmutableArray<MetadataReference> References()

@@ -470,6 +470,30 @@ public sealed partial class InputManager
 
     // ------------------------------------------------------------ 编辑键
 
+    // Native paste carries a snapshot. A keyboard shortcut reads the clipboard only on demand.
+    internal bool HandlePaste(string? text, IReadOnlyList<StorageFile> files)
+    {
+        _root.BeginDispatch();
+        try
+        {
+            var target = _root.FocusManager.FocusedElement ?? _root.RootElement;
+            if (!target.IsAttached) return false;
+            return DispatchPaste(target, text, files ?? Array.Empty<StorageFile>(), source: null);
+        }
+        finally
+        {
+            _root.EndDispatch();
+        }
+    }
+
+    bool DispatchPaste(Element target) => DispatchPaste(target, text: null, files: null, source: Clipboard);
+
+    bool DispatchPaste(Element target, string? text, IReadOnlyList<StorageFile>? files, Clipboard? source)
+    {
+        if (IsInsideDisabled(target) || !HasHandlerOnPath(target, EventKind.Paste)) return false;
+        return !Dispatch(target, new ClipboardEvent(source, text, files), EventKind.Paste, null);
+    }
+
     /// <summary>输入框上的按下默认动作；返回 true 表示已处理（不再执行通用默认动作）。</summary>
     bool EditingKeyAction(InputElement input, in RawKeyEvent raw, string logicalKey)
     {
@@ -506,7 +530,7 @@ public sealed partial class InputManager
                 case PhysicalKey.KeyV:
                     if (!composing && editable && !(_textInput?.HandlesClipboardShortcuts ?? false))
                     {
-                        if (Dispatch(input, new ClipboardEvent("paste"), EventKind.Paste, null))
+                        if (!DispatchPaste(input))
                             Paste(input);
                     }
                     return true;
@@ -727,9 +751,25 @@ public sealed partial class InputManager
 
     // ------------------------------------------------------------ 指针
 
-    void TextPointerDown(InputElement input, in RawPointerEvent raw)
+    void TextPointerDown(InputElement input, in RawPointerEvent raw, bool alreadyFocused)
     {
+        if (raw.Device == PointerType.Mouse && raw.ChangedButton == PointerButtons.Right)
+        {
+            // 未被自定义 ContextMenu 或用户处理器 PreventDefault() 拦截的右键按下：
+            // 保留当前选区与插入点，请求平台原生文本编辑菜单（支持该能力的后端如 HarmonyOS 会弹出编辑栏）。
+            if (ReferenceEquals(_activeClient?.Element, input))
+            {
+                var anchor = UIHost.ScaleRect(new Rect(raw.Position.X, raw.Position.Y, 1, 1), _contentScale);
+                _textInput?.ShowContextMenu(anchor);
+            }
+            return;
+        }
         if (raw.Device == PointerType.Mouse && raw.ChangedButton != PointerButtons.Left) return;
+        _textInput?.HideContextMenu();
+        // 再次点击已持焦的可编辑输入框（例如软键盘被收起或跨原生控件切回同一输入框）：
+        // FocusManager.Focus 对同一元素会提前返回，这里通知输入法桥重新确保会话已附着/显示。
+        if (alreadyFocused && !input.ReadOnly && !input.IsDisabled && ReferenceEquals(_activeClient?.Element, input))
+            _textInput?.Show();
         if (input.IsComposing) FinishComposition(input, commit: true, notifyPlatform: true);
         if (!input.IsAttached) return;
         input.History.BreakCoalescing(); // 点击定位后新的编辑单独成组

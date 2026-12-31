@@ -174,6 +174,7 @@ public sealed partial class StyleEngine
         if (_batchDepth++ == 0)
         {
             _replays?.Clear();
+            _hasCache.BatchActive = true;
             _hasCache.Clear();
             ClearScopeRoots();
             _ancestorBloom.Reset();
@@ -195,6 +196,7 @@ public sealed partial class StyleEngine
             _engine = null;
             if (--e._batchDepth == 0)
             {
+                e._hasCache.BatchActive = false;
                 e._hasCache.Clear();
                 e.ClearScopeRoots();
                 e._ancestorBloom.Reset();
@@ -339,6 +341,7 @@ public sealed partial class StyleEngine
     {
         if (cs.Parsed) return;
         cs.Parsed = true;
+        if (cs.Sheet.DeclarationBlocksReady) return;
         foreach (var rule in cs.Sheet.EnumerateRules())
         {
             if (rule is CssStyleRule s)
@@ -362,6 +365,7 @@ public sealed partial class StyleEngine
                 else cs.SetBlock(rule, block);
             }
         }
+        if (cs._diagnostics.Count == 0) cs.Sheet.DeclarationBlocksReady = true;
     }
 
     void EnsureCompiled()
@@ -409,9 +413,9 @@ public sealed partial class StyleEngine
     void CompileRules(IReadOnlyList<CssRule> rules, CascadeStyleSheet sheet, LayerNode layer, MediaGate? media, ContainerGate? container, ScopeGate? scope,
         bool starting, CustomPropertyRegistry registry, HasInvalidationSet.Builder has, ref int order)
     {
-        foreach (var rule in rules)
+        for (int i = 0; i < rules.Count; i++)
         {
-            switch (rule)
+            switch (rules[i])
             {
                 case CssStyleRule s:
                     AddRule(s, s.Selectors, sheet, layer, media, container, scope, starting, has, ref order);
@@ -423,6 +427,9 @@ public sealed partial class StyleEngine
                 case CssMediaRule m:
                 {
                     var gate = new MediaGate(m.Media, media);
+                    // 编译时按父子顺序初始化，之后 EnvironmentChanged 会按相同顺序更新所有条件。
+                    // 首次切换环境时，尚未命中过的规则也需要正确的旧值。
+                    gate.Evaluate(_mediaGeneration, Environment.Media);
                     _gates.Add(gate);
                     CompileRules(m.Rules, sheet, layer, gate, container, scope, starting, registry, has, ref order);
                     break;
@@ -493,15 +500,70 @@ public sealed partial class StyleEngine
     {
         if (!sheet.TryGetBlock(rule, out var block) || block.IsEmpty)
         {
-            // 只有无效声明的规则不参与级联，但 DevTools 仍需要看到它们：保留空块规则
-            if (block is null || block.RejectedDeclarations.Count == 0) return;
+            // 只有无效声明、仅含被 DevTools 注释掉的声明，或来自 DevTools 样式表的空规则不参与级联，
+            // 但 DevTools 仍需要看到它们以便保留未勾选声明并重新启用：保留空块规则
+            bool keepForDevTools = (block is not null && block.RejectedDeclarations.Count > 0)
+                || sheet.Origin == CascadeOrigin.DevTools
+                || HasCommentedDeclaration(sheet.Sheet.Text, rule);
+            if (!keepForDevTools) return;
+            block ??= PropertyDeclarationBlock.Empty;
         }
         var compiled = new CompiledRule(rule, selectors, block, sheet, layer, media) { Order = order++, Container = container, Scope = scope };
         _compiledRules.Add(compiled);
         // 作用域中的规则单独索引：匹配时还要求作用域根（见 StyleEngine.Scope）
         var index = scope is null ? (starting ? _startingIndex : _index) : (starting ? _startingScopedIndex : _scopedIndex);
-        index.Add(selectors, compiled);
-        has.Add(selectors);
+        // 索引项已标明是否含 :has()，普通规则无需再扫描一遍选择器列表。
+        bool containsHas = false;
+        for (int i = 0; i < selectors.Count; i++)
+            containsHas |= index.Add(selectors[i], compiled).ContainsHas;
+        if (containsHas) has.Add(selectors);
+    }
+
+    /// <summary>
+    /// 规则自身的声明块区间（花括号之内、第一条嵌套规则之前）是否包含形如 <c>/* name: value */</c> 的注释声明。
+    /// 仅在规则有 0 条有效声明时调用，避免给普通空规则或纯嵌套容器增加索引项。
+    /// </summary>
+    static bool HasCommentedDeclaration(string text, CssRule rule)
+    {
+        if (text.Length == 0) return false;
+        int start, end;
+        if (rule is CssStyleRule style)
+        {
+            int from = style.PreludeRange.End.Offset;
+            if (from < 0) from = 0;
+            if (from >= text.Length) return false;
+            int open = text.IndexOf('{', from);
+            if (open < 0) return false;
+            start = open + 1;
+            end = Math.Min(style.Range.End.Offset, text.Length);
+            if (end > start && text[end - 1] == '}') end--;
+            if (style.ChildRules.Count > 0)
+                end = Math.Min(end, Math.Max(start, style.ChildRules[0].Range.Start.Offset));
+        }
+        else if (rule is CssNestedDeclarationsRule)
+        {
+            start = Math.Clamp(rule.Range.Start.Offset, 0, text.Length);
+            end = Math.Clamp(rule.Range.End.Offset, start, text.Length);
+        }
+        else
+        {
+            return false;
+        }
+        if (end - start < 5) return false;
+        var span = text.AsSpan(start, end - start);
+        int i = 0;
+        while (i < span.Length - 1)
+        {
+            int openComment = span.Slice(i).IndexOf("/*".AsSpan());
+            if (openComment < 0) return false;
+            int bodyStart = i + openComment + 2;
+            int closeComment = span.Slice(bodyStart).IndexOf("*/".AsSpan());
+            int bodyEnd = closeComment < 0 ? span.Length : bodyStart + closeComment;
+            if (span.Slice(bodyStart, bodyEnd - bodyStart).IndexOf(':') > 0) return true;
+            if (closeComment < 0) return false;
+            i = bodyEnd + 2;
+        }
+        return false;
     }
 
     // ================= 解析 =================
@@ -546,19 +608,10 @@ public sealed partial class StyleEngine
         }
     }
 
-    readonly struct MediaFilter : IEntryFilter<CompiledRule>
+    readonly struct MediaFilter(bool checkMedia) : IEntryFilter<CompiledRule>
     {
-        readonly int _generation;
-        readonly MediaEnvironment _media;
-
-        public MediaFilter(int generation, MediaEnvironment media)
-        {
-            _generation = generation;
-            _media = media;
-        }
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool Accept(CompiledRule rule) => rule.Media is null || rule.Media.Evaluate(_generation, _media);
+        public bool Accept(CompiledRule rule) => rule.Media is null || !checkMedia || rule.Media.Value;
     }
 
     enum SlotState : byte { Free, Decided, RevertingOrigin, RevertingLayer }
@@ -604,7 +657,8 @@ public sealed partial class StyleEngine
         if (element is null) throw new ArgumentNullException(nameof(element));
         EnsureCompiled();
         if (_startingIndex.Count == 0 && _startingScopedIndex.Count == 0) return false;
-        var list = new List<SelectorIndex<CompiledRule>.Entry>();
+        // 在级联缓冲的末尾临时追加，已有的匹配项不参与本次判断。
+        int start = _entries.Count;
         AncestorBloomFilter? bloom = null;
         bool resetBloom = false;
         if (AncestorBloomEnabled && _startingIndex.HasAncestorHashes)
@@ -615,15 +669,21 @@ public sealed partial class StyleEngine
         }
         try
         {
-            _startingIndex.CollectMatches(element, list, pseudoElement, _batchDepth > 0 ? _hasCache : null, bloom, out _);
+            // 这里只判断是否可能匹配，不排序，也不提前排除媒体条件。默认过滤器接受所有规则，
+            // 与实际级联共用同一份泛型匹配代码，避免 NativeAOT 为起始样式再生成一份。
+            var allMedia = default(MediaFilter);
+            _startingIndex.CollectMatchesUnordered(element, _entries, pseudoElement, _batchDepth > 0 ? _hasCache : null,
+                bloom, ref allMedia, out _);
+            // 作用域中的 @starting-style 规则只按索引保守判断。
+            if (_entries.Count == start && _startingScopedIndex.Count > 0)
+                _startingScopedIndex.CollectCandidates(element, _entries, pseudoElement);
+            return _entries.Count > start;
         }
         finally
         {
+            if (_entries.Count > start) _entries.RemoveRange(start, _entries.Count - start);
             if (resetBloom) _ancestorBloom.Reset();
         }
-        // 作用域中的 @starting-style 规则：只按索引判断可能匹配（保守）
-        if (list.Count == 0 && _startingScopedIndex.Count > 0) _startingScopedIndex.CollectCandidates(element, list, pseudoElement);
-        return list.Count > 0;
     }
 
     internal bool TryApplySimpleInlineFast(ComputedStyle baseStyle, string inlineText, out ComputedStyle result)
@@ -705,13 +765,14 @@ public sealed partial class StyleEngine
 
         try
         {
-            CollectBlocks(element, parentStyle, pseudoElement, record, startingStyle);
+            var inline = CollectBlocks(element, parentStyle, pseudoElement, record, startingStyle);
             // 与元素当前的样式对齐（见 Compute 的末尾）。按内容比较，所以动画的基础样式解析（levels / early）同样适用；
             // 伪元素（当前样式属于原始元素）、起始样式（过渡起点，单独的实例）与 DevTools 记录不参与
             _previous = pseudoElement == PseudoElementKind.None && !startingStyle && record is null ? element.CurrentStyle : null;
             // 匹配结果缓存（见 StyleEngine.MatchedCache）：普通解析才查（含根元素与 dir 提示，跳过过渡/动画中间帧）
             sbyte dirHint = -1;
-            int slot = pseudoElement == PseudoElementKind.None && !startingStyle && record is null && early is null
+            // 坐标变体的声明数组仅由单个元素持有，不作为长寿命匹配缓存的键。
+            int slot = inline is not { IsOffsetVariant: true } && pseudoElement == PseudoElementKind.None && !startingStyle && record is null && early is null
                 ? MatchedCacheSlot(element, parent, isRoot, out dirHint) : -1;
             if (slot >= 0 && MatchedCacheLookup(slot, parent, isRoot, (byte)dirHint) is { } cached)
             {
@@ -747,7 +808,7 @@ public sealed partial class StyleEngine
     bool _evaluatedHas;
     bool _blocksHaveLogicalInline;
 
-    void CollectBlocks(StyleElement element, ComputedStyle? parentStyle, PseudoElementKind pseudo, StyleMatchRecord? record, bool startingStyle, bool skipInline = false)
+    CssInlineStyle? CollectBlocks(StyleElement element, ComputedStyle? parentStyle, PseudoElementKind pseudo, StyleMatchRecord? record, bool startingStyle, bool skipInline = false)
     {
         MatchPasses++;
         _entries.Clear();
@@ -771,7 +832,7 @@ public sealed partial class StyleEngine
             if (_batchDepth > 0) bloom.SyncToParentOf(element);
             else bloom.BuildFromAncestors(element);
         }
-        var mediaFilter = new MediaFilter(_mediaGeneration, Environment.Media);
+        var mediaFilter = new MediaFilter(checkMedia: true);
         bool recording = record is not null;
         if (recording)
         {
@@ -828,7 +889,8 @@ public sealed partial class StyleEngine
             }
         }
 
-        if (!skipInline && pseudo == PseudoElementKind.None && element.InlineStyle is { } inline)
+        var inline = !skipInline && pseudo == PseudoElementKind.None ? element.InlineStyle : null;
+        if (inline is not null)
         {
             var block = inline.Block;
             if (!block.IsEmpty || (record is not null && block.Rejected.Length > 0))
@@ -853,6 +915,7 @@ public sealed partial class StyleEngine
                 if (rec is not null && _recordedRules.Add(rec)) record.Rules.Add(rec);
             }
         }
+        return inline;
     }
 
     /// <summary>同一规则又有一个选择器命中：其块（普通与 !important）取更高的特异性；记录模式下匹配记录也随之更新。</summary>
@@ -989,7 +1052,8 @@ public sealed partial class StyleEngine
         MatchedRule? rec = recording ? CreateRecord(rule, specificity, selector) : null;
         int first = _blockCount;
         // 普通层：层按后序编号（未分层的根最大）；!important 层逆序（未分层最小）
-        if (block.Normal.Length > 0 || (recording && block.Rejected.Length > 0))
+        // 记录模式（DevTools）下空块规则（仅含无效声明或被注释掉的声明）也要保留匹配记录，便于显示未勾选声明并重新启用
+        if (block.Normal.Length > 0 || (recording && (block.Rejected.Length > 0 || block.Important.Length == 0)))
             AddBlock(block.Normal, block.Rejected, normalLevel, layer.Rank, specificity, proximity, rule.Order, layer, originRank, selector, rec, block.NormalHasLogicalInline);
         if (block.Important.Length > 0)
             AddBlock(block.Important, Array.Empty<RejectedDeclaration>(), importantLevel, -layer.Rank, specificity, proximity, rule.Order, layer, originRank, selector, rec, block.ImportantHasLogicalInline);

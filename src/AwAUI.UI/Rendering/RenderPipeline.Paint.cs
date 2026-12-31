@@ -200,30 +200,112 @@ public sealed partial class RenderPipeline
     int _recordedUnits;
     int _reusedUnits;
 
+    readonly List<HitClip> _materializeClipList = new(4);
+    readonly List<int> _materializeClipSrcIdx = new(4);
+    readonly List<HitRadii> _materializeRadiiList = new(4);
+    readonly List<int> _materializeRadiiSrcIdx = new(4);
+
     /// <summary>
     /// 一个录制单元的命中表快照。只在以下条件下缓存：录制期间没有发生「只有遍历才会产生的副作用」
     /// （替换内容可见性、背景滤镜读取范围、滚动条快路径候选），且所有条目的坐标空间与裁剪上下文都等于单元开始录制时的值。
     /// 表格以单元的 <see cref="DisplayList"/> 实例为键：缓存列表重录后键随之换新，失效条件与 DisplayList 缓存完全一致。
+    /// 底层数组保留在实例上供下次物化复用，避免滚动虚拟化时每帧重复分配 <see cref="HitEntry"/>[] / <see cref="HitClip"/>[] / <see cref="HitRadii"/>[]。
     /// </summary>
     internal sealed class UnitHitCache
     {
-        public UnitHitCache(DisplayList forList, HitEntry[]? entries, Rect startClip, RoundRect startClipShape, int nestedUnits, long layeringSerial, Point origin = default, bool hasInnerClip = false, bool isComplete = false)
-            => Set(forList, entries, startClip, startClipShape, nestedUnits, layeringSerial, origin, hasInnerClip, isComplete);
+        HitEntry[]? _entries;
+        HitClip[]? _localClips;
+        HitRadii[]? _localRadii;
+        HitMonotonicRange[]? _monotonicRanges;
+        HitMonotonicRun[]? _monotonicRuns;
+
+        public UnitHitCache(DisplayList forList, Rect startClip, RoundRect startClipShape, int nestedUnits, long layeringSerial)
+            => SetMetadata(forList, startClip, startClipShape, nestedUnits, layeringSerial);
 
         /// <summary>
-        /// 改写快照（每个 <see cref="RenderBox"/> 复用一个实例，重录时不再分配）。<paramref name="entries"/> 为 null 表示
-        /// 录制时只留下元数据、不复制命中表：单元第一次被复用时才把遍历产生的条目物化进来（见 <see cref="MaterializeHits"/>）。
-        /// 每帧都重录的单元因此不再为永远不会重放的快照分配数组。
+        /// 改写元数据（每个 <see cref="RenderBox"/> 复用一个实例与底层数组，重录时不再分配）：
+        /// 录制时只留下元数据、不复制命中表；单元第一次被复用时才把遍历产生的条目物化进来（见 <see cref="MaterializeHits"/>）。
         /// </summary>
-        public void Set(DisplayList forList, HitEntry[]? entries, Rect startClip, RoundRect startClipShape, int nestedUnits, long layeringSerial,
-            Point origin = default, bool hasInnerClip = false, bool isComplete = false,
-            HitMonotonicRange[]? monotonicRanges = null, HitMonotonicRun[]? monotonicRuns = null,
-            HitClip[]? localClips = null, HitRadii[]? localRadii = null)
+        public void SetMetadata(DisplayList forList, Rect startClip, RoundRect startClipShape, int nestedUnits, long layeringSerial)
         {
+            DropEntries();
             ForList = forList;
-            Entries = entries;
-            LocalClips = localClips;
-            LocalRadii = localRadii;
+            StartClip = startClip;
+            StartClipShape = startClipShape;
+            NestedUnits = nestedUnits;
+            LayeringSerial = layeringSerial;
+            Origin = default;
+            HasInnerClip = false;
+            IsComplete = false;
+        }
+
+        /// <summary>丢弃已物化的条目（保留元数据与底层数组，清空托管引用避免保留已卸载元素）：下次复用时遍历一次，再按当时的坐标重新物化。</summary>
+        public void DropEntries()
+        {
+            if (EntryCount > 0 && _entries is not null)
+                Array.Clear(_entries, 0, EntryCount);
+            HasEntries = false;
+            EntryCount = 0;
+            LocalClipCount = 0;
+            LocalRadiiCount = 0;
+            MonotonicRangeCount = 0;
+            MonotonicRunCount = 0;
+        }
+
+        /// <summary>使元数据失效但保留实例与底层数组，供下次录制复用。</summary>
+        public void Invalidate()
+        {
+            DropEntries();
+            ForList = null!;
+        }
+
+        public HitEntry[] RentEntriesBuffer(int count)
+        {
+            if (_entries is null || _entries.Length < count)
+                _entries = new HitEntry[count];
+            else if (count < EntryCount)
+                Array.Clear(_entries, count, EntryCount - count);
+            return _entries;
+        }
+
+        public HitClip[] RentLocalClipsBuffer(int count)
+        {
+            if (_localClips is null || _localClips.Length < count)
+                _localClips = new HitClip[count];
+            return _localClips;
+        }
+
+        public HitRadii[] RentLocalRadiiBuffer(int count)
+        {
+            if (_localRadii is null || _localRadii.Length < count)
+                _localRadii = new HitRadii[count];
+            return _localRadii;
+        }
+
+        public HitMonotonicRange[] RentMonotonicRangesBuffer(int count)
+        {
+            if (_monotonicRanges is null || _monotonicRanges.Length < count)
+                _monotonicRanges = new HitMonotonicRange[count];
+            return _monotonicRanges;
+        }
+
+        public HitMonotonicRun[] RentMonotonicRunsBuffer(int count)
+        {
+            if (_monotonicRuns is null || _monotonicRuns.Length < count)
+                _monotonicRuns = new HitMonotonicRun[count];
+            return _monotonicRuns;
+        }
+
+        public void CommitEntries(int entryCount, int localClipCount, int localRadiiCount, int monotonicRangeCount, int monotonicRunCount,
+            Rect startClip, RoundRect startClipShape, int nestedUnits, long layeringSerial,
+            Point origin, bool hasInnerClip, bool isComplete)
+        {
+            HasEntries = true;
+            EntryCount = entryCount;
+            LocalClipCount = localClipCount;
+            LocalRadiiCount = localRadiiCount;
+            MonotonicRangeCount = monotonicRangeCount;
+            MonotonicRunCount = monotonicRunCount;
             StartClip = startClip;
             StartClipShape = startClipShape;
             NestedUnits = nestedUnits;
@@ -231,29 +313,25 @@ public sealed partial class RenderPipeline
             Origin = origin;
             HasInnerClip = hasInnerClip;
             IsComplete = isComplete;
-            MonotonicRanges = monotonicRanges;
-            MonotonicRuns = monotonicRuns;
-        }
-
-        /// <summary>丢弃已物化的条目（保留元数据）：下次复用时遍历一次，再按当时的坐标重新物化。</summary>
-        public void DropEntries()
-        {
-            Entries = null;
-            LocalClips = null;
-            LocalRadii = null;
-            MonotonicRanges = null;
-            MonotonicRuns = null;
         }
 
         /// <summary>快照所属的录制结果：只有 <see cref="RenderBox.Cache"/> 仍是这份列表时快照才有效。</summary>
         public DisplayList ForList { get; private set; } = null!;
 
-        /// <summary>命中表条目的快照；null 表示尚未物化（第一次复用时填充）。</summary>
-        public HitEntry[]? Entries { get; private set; }
-        public HitClip[]? LocalClips { get; private set; }
-        public HitRadii[]? LocalRadii { get; private set; }
-        public HitMonotonicRange[]? MonotonicRanges { get; private set; }
-        public HitMonotonicRun[]? MonotonicRuns { get; private set; }
+        /// <summary>是否已物化命中表条目；false 表示尚未物化（第一次复用时填充）。</summary>
+        public bool HasEntries { get; private set; }
+        public int EntryCount { get; private set; }
+        public int LocalClipCount { get; private set; }
+        public int LocalRadiiCount { get; private set; }
+        public int MonotonicRangeCount { get; private set; }
+        public int MonotonicRunCount { get; private set; }
+
+        public ReadOnlySpan<HitEntry> EntriesSpan => _entries is not null ? _entries.AsSpan(0, EntryCount) : ReadOnlySpan<HitEntry>.Empty;
+        public ReadOnlySpan<HitClip> LocalClipsSpan => _localClips is not null ? _localClips.AsSpan(0, LocalClipCount) : ReadOnlySpan<HitClip>.Empty;
+        public ReadOnlySpan<HitRadii> LocalRadiiSpan => _localRadii is not null ? _localRadii.AsSpan(0, LocalRadiiCount) : ReadOnlySpan<HitRadii>.Empty;
+        public ReadOnlySpan<HitMonotonicRange> MonotonicRangesSpan => _monotonicRanges is not null ? _monotonicRanges.AsSpan(0, MonotonicRangeCount) : ReadOnlySpan<HitMonotonicRange>.Empty;
+        public ReadOnlySpan<HitMonotonicRun> MonotonicRunsSpan => _monotonicRuns is not null ? _monotonicRuns.AsSpan(0, MonotonicRunCount) : ReadOnlySpan<HitMonotonicRun>.Empty;
+
         public Rect StartClip { get; private set; }
         public RoundRect StartClipShape { get; private set; }
 
@@ -273,10 +351,10 @@ public sealed partial class RenderPipeline
         public int NestedUnits { get; private set; }
     }
 
-    static void SetHitCache(RenderBox b, DisplayList list, HitEntry[]? entries, Rect startClip, RoundRect startClipShape, int nestedUnits, long layeringSerial)
+    static void SetHitCache(RenderBox b, DisplayList list, Rect startClip, RoundRect startClipShape, int nestedUnits, long layeringSerial)
     {
-        if (b.HitCache is { } cache) cache.Set(list, entries, startClip, startClipShape, nestedUnits, layeringSerial);
-        else b.HitCache = new UnitHitCache(list, entries, startClip, startClipShape, nestedUnits, layeringSerial);
+        if (b.HitCache is { } cache) cache.SetMetadata(list, startClip, startClipShape, nestedUnits, layeringSerial);
+        else b.HitCache = new UnitHitCache(list, startClip, startClipShape, nestedUnits, layeringSerial);
     }
 
     /// <summary>
@@ -467,6 +545,7 @@ public sealed partial class RenderPipeline
         _suppress = 0;
         _unitDepth = 0;
         _recordedUnits = _reusedUnits = 0;
+        TextPairsRecorded = 0;
         _clipScope = rootEl;
         _cull = new Rect(0, 0, Math.Max(1, _viewport.Width), Math.Max(1, _viewport.Height));
         if (_escapeDirty) ComputeClipEscapes(rootEl);
@@ -478,7 +557,7 @@ public sealed partial class RenderPipeline
         ApplyCompositeChanges();
         // 墨迹只取决于布局几何与（会标记绘制脏的）样式变化：没有布局几何变化时（例如 InvalidateAll /
         // 滚动条样式变化触发的整帧重绘）只沿绘制脏路径重算，不再遍历整棵树。合成属性的变化已由
-        // ApplyCompositeChanges 就地更新。调用方在 _scrollInkFull 时把 geometryChanged 置为 true。
+        // ApplyCompositeChanges 就地更新。调用方在 _scrollInkMixed 时把 geometryChanged 置为 true。
         _outgrownLayerBoxes?.Clear();
         ComputeInk(rootEl, dirtyOnly: !geometryChanged || !fullInk, allowMonotonicReuse: !geometryChanged);
         CollectNewDamage();
@@ -667,6 +746,8 @@ public sealed partial class RenderPipeline
     void ComputeInk(Element rootEl, bool dirtyOnly, bool allowMonotonicReuse = true)
     {
         if (!dirtyOnly) _treeHasOverflowClip = false;
+        bool textPairs = _denseTextPaintSerial == _paintSerial && !_hasTableBoxes
+            && _generated.Count == 0 && _markers.Count == 0 && _inlineFilterAtomics.Count == 0;
         var stack = _inkStack;
         stack.Clear();
         stack.Push((rootEl, false));
@@ -686,7 +767,14 @@ public sealed partial class RenderPipeline
                 }
                 if (!_treeHasOverflowClip && b.Style is { } clipStyle && ClipsOverflow(clipStyle) && clipStyle.Display != CssDisplay.Contents)
                     _treeHasOverflowClip = true;
-                if (dirtyOnly && allowMonotonicReuse && b.MonotonicChildAxis != RenderBox.MonotonicNone && TryKeepContainerInk(e, b)) continue;
+                if (dirtyOnly && allowMonotonicReuse && _denseTextPaintSerial != _paintSerial
+                    && b.MonotonicChildAxis != RenderBox.MonotonicNone && TryKeepContainerInk(e, b)) continue;
+                if (b.Kind != BoxKind.Container && _markers.Count == 0)
+                {
+                    b.MonotonicChildAxis = RenderBox.MonotonicNone;
+                    FinishInk(b, OwnInk(b));
+                    continue;
+                }
                 stack.Push((e, true));
                 if (b.Kind == BoxKind.Container)
                 {
@@ -695,6 +783,8 @@ public sealed partial class RenderPipeline
                     {
                         var c = ch[i];
                         if (dirtyOnly && ((c.DirtyFlags | c.DescendantDirtyFlags) & DirtyMasks.Repaint) == 0 && c.Render is not { InkDirty: true }) continue;
+                        // 普通父子对不含裁剪、变换或其他盒，直接完成后序合并，免去整行压栈再倒序读取。
+                        if (textPairs && c.Render is { HasBox: true } cb && TryComputeTextPairInk(c, cb)) continue;
                         stack.Push((c, false));
                     }
                     // 伪元素的布局与绘制变化由原始元素的脏标记表示。
@@ -725,11 +815,50 @@ public sealed partial class RenderPipeline
         }
     }
 
+    // 密集更新中常见一个普通流容器包一段动态文字。一次访问同时完成叶子和父盒的后序合并，
+    // 保留段落原有的溢出计算。若任一盒存在变换、裁剪、描边、额外内容等则走完整遍历。
+    bool TryComputeTextPairInk(Element e, RenderBox b)
+    {
+        if (b.Kind != BoxKind.Container || e.ChildCount != 1 || b.Flow?.OwnBoxes is not null
+            || b.Paragraph is not null || b.DirtySerial != _paintSerial
+            || e._children[0] is not TextElement { ChildCount: 0, Render: { Kind: BoxKind.Paragraph,
+                HasBox: true, Paragraph: { HasRareState: false, IsEmpty: false, LiveTextSlotId: > 0 } para } child } text
+            || (text.DirtyFlags & ElementDirtyFlags.LiveText) == 0 || child.DirtySerial != _paintSerial
+            || !IsPlainFlowBox(b) || !IsPlainFlowBox(child)
+            || e.Parent?.Render?.TranslationBasis is { Perspective: >= 0 }) return false;
+
+        var ink = IncludeTextInk(child, para, child.Style!, child.Border);
+        b.InkDirty = false;
+        child.InkDirty = false;
+        SetPlainInk(child, ink);
+        SetPlainInk(b, Union(b.Border, ink));
+        return true;
+    }
+
+    static void SetPlainInk(RenderBox box, Rect ink)
+    {
+        box.MonotonicChildAxis = RenderBox.MonotonicNone;
+        box.Ink = ink;
+        box.ContentInkLocal = ink.Width <= 0 && ink.Height <= 0 ? default : ink.Offset(-box.Border.X, -box.Border.Y);
+    }
+
+    static bool IsPlainFlowBox(RenderBox box)
+    {
+        if (!box.CanPaintPlainFlow) return false;
+        if (box.HasPlainFlowStyle) return true;
+        if (box.Style is not { IsAnimatedSample: false, Visibility: CssVisibility.Visible } s
+            || s.Display is CssDisplay.None or CssDisplay.Contents || IsTablePartDisplay(s.Display) || MayBeLayered(s)
+            || ClipsOverflow(s) || s.OutlineStyle is not (CssLineStyle.None or CssLineStyle.Hidden)
+            || !(box.HasPlainDecoration || CheckPlainDecoration(box, s))) return false;
+        box.NotePlainFlowStyle();
+        return true;
+    }
+
     internal int SparseInkReuses { get; private set; }
     internal int DenseInkReuses { get; private set; }
     internal int UniformTextInkReuses { get; private set; }
 
-    // 原先单调的列表仅有普通文本叶子重绘时，逐个验证子墨迹不变即可保留父盒并集和剔除轴。
+    // 原先单调的列表仅有普通文本叶子或子盒未变的小容器重绘时，逐个验证子墨迹不变即可保留父盒并集和剔除轴。
     // 边界扩大或缩小、层叠变化或有额外盒时，原后序遍历负责重新合并。
     bool TryKeepContainerInk(Element e, RenderBox box)
     {
@@ -752,11 +881,30 @@ public sealed partial class RenderPipeline
         {
             var child = branches[i];
             if (((child.DirtyFlags | child.DescendantDirtyFlags) & DirtyMasks.Repaint) == 0) continue;
-            if (child.ChildCount != 0 || child.Render is not { Kind: BoxKind.Paragraph, HasBox: true, Style: { } s } row
+            if (child.Render is not { HasBox: true, Style: { } s } row
                 || s.Order != 0 || s.Display is CssDisplay.None or CssDisplay.Contents || IsLayered(row)
                 || row.HasEffects || child.HasVisualSlotOrOverride || (!_treeHasOverflowClip && ClipsOverflow(s))) return false;
+            bool small = row.Kind == BoxKind.Container;
+            if (small)
+            {
+                // 仅在稀疏、几何未改且后代无需重绘时，直接用已验证的子盒墨迹复算这一项。
+                // 行内匿名盒、表格、视觉槽、变换及大型子集合沿用完整路径。
+                if (sparse is null || _hasTableBoxes || row.InkDirty
+                    || row.Flow is { HasInlineContent: true } or { SplitPending: true } or { SplitElements: not null }
+                    || row.MonotonicChildAxis != RenderBox.MonotonicNone || child.ChildCount >= MinMonotonicChildren
+                    || (child.DescendantDirtyFlags & DirtyMasks.Repaint) != 0) return false;
+                for (int j = 0; j < child.ChildCount; j++)
+                {
+                    var item = child.Children[j];
+                    if (item.Render is not { HasBox: true, InkDirty: false } sub || sub.HasEffects
+                        || item.HasVisualSlotOrOverride || IsLayered(sub)
+                        || ((item.DirtyFlags | item.DescendantDirtyFlags) & DirtyMasks.Repaint) != 0) return false;
+                }
+            }
+            else if (row.Kind != BoxKind.Paragraph || child.ChildCount != 0) return false;
             var previous = row.Ink;
-            FinishInk(row, OwnInk(row));
+            var own = OwnInk(row);
+            FinishInk(row, small && child.ChildCount != 0 ? UnionChildInk(child, row, own) : own);
             if (row.HasEffects || !row.Ink.Equals(previous)) return false;
         }
         if (sparse is null) DenseInkReuses++;
@@ -903,31 +1051,40 @@ public sealed partial class RenderPipeline
         }
         if (b.Paragraph is { IsEmpty: false } para)
         {
-            // 段落文本可能溢出内容盒（nowrap、不可断的长词）
-            var tl = para.Layout;
-            tl.Layout(b.ContentWidth + TextParagraph.WidthSlack);
-            // 对齐方式可能让溢出的行向任一侧伸出：两侧都按溢出量外扩
-            float over = Math.Max(0, tl.Width - b.ContentWidth);
-            // 字形可能伸出行盒：line-height 小于字体内容区（约 1–1.5 em）时上下各伸出差值的一半；斜体与负侧边距向两侧悬垂
-            float em = para.MaxFontSize;
-            float minLine = float.PositiveInfinity;
-            int lines = tl.LineCount;
-            for (int i = 0; i < lines; i++) minLine = Math.Min(minLine, tl.GetLine(i).Height);
-            if (float.IsInfinity(minLine)) minLine = 0;
-            // 含原子行内盒的段落：行盒的高度由原子盒撑开，文字在自己的行内盒（段落的 line-height）中，字形伸出的是那个盒，
-            // 而不是行盒（例如 line-height 小于字号的文字与高图片同行，文字落在行盒底部时下伸部件伸出段落）
-            if (para.Atomics is not null) minLine = Math.Min(minLine, LineHeightOf(s));
-            float glyphY = Math.Max(0, (GlyphExtentEm * em - minLine) / 2);
-            float glyphX = GlyphOverhangEm * em;
-            if (!(glyphY < 1e6f)) glyphY = 1e6f;
-            if (!(glyphX < 1e6f)) glyphX = 1e6f;
-            r = Union(r, new Rect(b.ContentX - over - glyphX - 1, b.ContentY - glyphY - 1, b.ContentWidth + 2 * (over + glyphX) + 2,
-                Math.Max(tl.Height, b.ContentHeight) + 2 * glyphY + 2));
+            r = IncludeTextInk(b, para, s, r);
             // 行内盒的背景 / 边框（纵向内边距可能伸出段落）、阴影与 outline（RenderPipeline.InlineDecorations.cs）
             if (para.Decorations is not null) r = Union(r, InlineDecorationInk(b, para));
             // 行内元素的滤镜外扩（RenderPipeline.InlineEffects.cs）
             if (para.Effects is { HasFilter: true }) r = Union(r, InlineEffectsInk(b, para));
         }
+        return r;
+    }
+
+    static Rect IncludeTextInk(RenderBox b, TextParagraph para, ComputedStyle s, Rect r)
+    {
+        // 段落文本可能溢出内容盒（nowrap、不可断的长词）
+        var tl = para.Layout;
+        tl.Layout(b.ContentWidth + TextParagraph.WidthSlack);
+        // 对齐方式可能让溢出的行向任一侧伸出：两侧都按溢出量外扩
+        float over = Math.Max(0, tl.Width - b.ContentWidth);
+        // 字形可能伸出行盒：line-height 小于字体内容区（约 1–1.5 em）时上下各伸出差值的一半；斜体与负侧边距向两侧悬垂
+        float em = para.MaxFontSize;
+        // 单行布局的段落高度正好是这一行的行高，无需构造完整 LineMetrics。
+        float height = tl.Height;
+        int lines = tl.LineCount;
+        float minLine = lines == 1 ? height : float.PositiveInfinity;
+        if (lines > 1)
+            for (int i = 0; i < lines; i++) minLine = Math.Min(minLine, tl.GetLine(i).Height);
+        if (float.IsInfinity(minLine)) minLine = 0;
+        // 含原子行内盒的段落：行盒的高度由原子盒撑开，文字在自己的行内盒（段落的 line-height）中，字形伸出的是那个盒，
+        // 而不是行盒（例如 line-height 小于字号的文字与高图片同行，文字落在行盒底部时下伸部件伸出段落）
+        if (para.Atomics is not null) minLine = Math.Min(minLine, LineHeightOf(s));
+        float glyphY = Math.Max(0, (GlyphExtentEm * em - minLine) / 2);
+        float glyphX = GlyphOverhangEm * em;
+        if (!(glyphY < 1e6f)) glyphY = 1e6f;
+        if (!(glyphX < 1e6f)) glyphX = 1e6f;
+        r = Union(r, new Rect(b.ContentX - over - glyphX - 1, b.ContentY - glyphY - 1, b.ContentWidth + 2 * (over + glyphX) + 2,
+            Math.Max(height, b.ContentHeight) + 2 * glyphY + 2));
         return r;
     }
 
@@ -1615,6 +1772,15 @@ public sealed partial class RenderPipeline
                 reuseStartClip, reuseStartClipShape, reuseStartSpaceNull);
             return;
         }
+        // 未完整露出的单元下帧会因相对裁剪区变化而再次失效，直接写入父流。
+        // 完整单元仍缓存整行，新进入的后代随它录制。已有子缓存先按上面的常规路径复用。
+        if (LastFrameScrolled && ReuseRootDisplayListBuffer && !_buildLayerTree && _transformDepth == 0
+            && ((_unitDepth != 0 && b.Cache is null) || !ContainsRect(_cull, b.Ink)))
+        {
+            MarkDirectlyRecorded(b);
+            PaintBody(b, isContext);
+            return;
+        }
         if (activeLayer is not null) PauseLayerSegment(activeLayer);
         // 统计元素与层叠上下文的连续帧缓存抖动：连续 3 帧都刚录完下一帧又失效，则下帧起暂时平铺直录进父单元，
         // 避免高频动态仪表盘（含 contain: layout size 单元格）白白分配上千个命中率为 0% 的短命 DisplayList。
@@ -1677,9 +1843,9 @@ public sealed partial class RenderPipeline
         {
             // 只记录元数据：条目在单元第一次被复用时才复制进缓存（见 MaterializeHits）。
             // 每帧都重录的单元因此不会为永远不会重放的快照分配 HitEntry[]。
-            SetHitCache(b, list, null, startClip, startClipShape, _recordedUnits + _reusedUnits - unitsStart, _layeringSerial);
+            SetHitCache(b, list, startClip, startClipShape, _recordedUnits + _reusedUnits - unitsStart, _layeringSerial);
         }
-        else b.HitCache = null;
+        else b.HitCache?.Invalidate();
         b.Cache = list;
         b.CacheLocalOrigin = local;
         b.CacheAbsoluteContent = absoluteStart != _absoluteContentSerial;
@@ -1754,12 +1920,15 @@ public sealed partial class RenderPipeline
         Rect startClip, RoundRect startClipShape, bool startSpaceNull)
     {
         if (GetHitCache(b) is not { } cache) return;
-        // 纯滚动帧里已有快照的单元每帧都在平移：不要每帧重新 new HitEntry[] 制造垃圾，等停滚后再按静止位置物化；
-        // 首次物化（Entries == null）仍照常执行，让无内部裁剪的局部原点单元在下一滚动帧立即走平移重放快路径。
-        if (_scrollRepaint && cache.Entries is not null && (cache.IsComplete || !ContainsRect(_cull, b.Ink)))
+        // 纯滚动帧里已有快照的单元每帧都在平移：不要每帧重新物化制造垃圾，等停滚后再按静止位置物化；
+        // 首次物化（!HasEntries）仍照常执行，让无内部裁剪的局部原点单元在下一滚动帧立即走平移重放快路径。
+        // 增删定位行会推进层叠版本。旧版本已经无法重放，完整遍历后就地刷新它，
+        // 否则快速滚动中的同一批可见行会一直回退到子树遍历。
+        if (_scrollRepaint && cache.HasEntries
+            && ((cache.IsComplete && cache.LayeringSerial == _layeringSerial) || !ContainsRect(_cull, b.Ink)))
             return;
         // 若缓存已物化且坐标、裁剪与层叠代数均未变化则无需重复物化；滚动平移后允许按新原点重新物化，使停滚后恢复 O(1) 重放。
-        if (cache.Entries is not null
+        if (cache.HasEntries
             && cache.Origin.X == b.Border.X && cache.Origin.Y == b.Border.Y
             && cache.LayeringSerial == _layeringSerial
             && startClip.Equals(cache.StartClip)
@@ -1791,11 +1960,15 @@ public sealed partial class RenderPipeline
         }
 
         int count = hitEnd - hitStart;
-        var entries = new HitEntry[count];
-        List<HitClip>? localClipList = null;
-        List<int>? localClipSrcIdx = null;
-        List<HitRadii>? localRadiiList = null;
-        List<int>? localRadiiSrcIdx = null;
+        var entries = count > 0 ? cache.RentEntriesBuffer(count) : null;
+        var localClipList = _materializeClipList;
+        var localClipSrcIdx = _materializeClipSrcIdx;
+        var localRadiiList = _materializeRadiiList;
+        var localRadiiSrcIdx = _materializeRadiiSrcIdx;
+        localClipList.Clear();
+        localClipSrcIdx.Clear();
+        localRadiiList.Clear();
+        localRadiiSrcIdx.Clear();
         int lastSrcClip = -1, lastDstClip = 0;
         int lastSrcRadii = 0, lastDstRadii = 0;
 
@@ -1811,8 +1984,6 @@ public sealed partial class RenderPipeline
                 }
                 else
                 {
-                    localClipList ??= new List<HitClip>(4);
-                    localClipSrcIdx ??= new List<int>(4);
                     int found = -1;
                     for (int c = 0; c < localClipSrcIdx.Count; c++)
                         if (localClipSrcIdx[c] == h.ClipIndex) { found = c; break; }
@@ -1837,8 +2008,6 @@ public sealed partial class RenderPipeline
                 }
                 else
                 {
-                    localRadiiList ??= new List<HitRadii>(4);
-                    localRadiiSrcIdx ??= new List<int>(4);
                     int found = -1;
                     for (int r = 0; r < localRadiiSrcIdx.Count; r++)
                         if (localRadiiSrcIdx[r] == h.RadiiIndex) { found = r + 1; break; }
@@ -1854,22 +2023,33 @@ public sealed partial class RenderPipeline
                 }
             }
 
-            entries[i] = new HitEntry(h.Element, h.ShapeRect, localClipIdx, localRadiiIdx, h.PointerEventsNone, h.Space, h.ScrollbarAxis);
+            entries![i] = new HitEntry(h.Element, h.ShapeRect, localClipIdx, localRadiiIdx, h.PointerEventsNone, h.Space, h.ScrollbarAxis);
         }
 
-        HitMonotonicRange[]? cachedRanges = null;
-        HitMonotonicRun[]? cachedRuns = null;
+        int localClipCount = localClipList.Count;
+        if (localClipCount > 0)
+        {
+            var dst = cache.RentLocalClipsBuffer(localClipCount);
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(localClipList).CopyTo(dst);
+        }
+        int localRadiiCount = localRadiiList.Count;
+        if (localRadiiCount > 0)
+        {
+            var dst = cache.RentLocalRadiiBuffer(localRadiiCount);
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(localRadiiList).CopyTo(dst);
+        }
+
         int rangeCount = _hitMonotonicRanges.Count - rangeStart;
+        int totalRuns = 0;
         if (rangeCount > 0)
         {
-            int totalRuns = 0;
             for (int i = 0; i < rangeCount; i++)
             {
                 var r = _hitMonotonicRanges[rangeStart + i];
                 totalRuns += r.RunEnd - r.RunStart;
             }
-            cachedRanges = new HitMonotonicRange[rangeCount];
-            cachedRuns = new HitMonotonicRun[totalRuns];
+            var cachedRanges = cache.RentMonotonicRangesBuffer(rangeCount);
+            var cachedRuns = totalRuns > 0 ? cache.RentMonotonicRunsBuffer(totalRuns) : null;
             int runDst = 0;
             for (int i = 0; i < rangeCount; i++)
             {
@@ -1878,7 +2058,7 @@ public sealed partial class RenderPipeline
                 for (int k = r.RunStart; k < r.RunEnd; k++)
                 {
                     var run = _hitRuns[k];
-                    cachedRuns[runDst++] = new HitMonotonicRun(run.HitStart - hitStart, run.HitEnd - hitStart, run.Min, run.Max);
+                    cachedRuns![runDst++] = new HitMonotonicRun(run.HitStart - hitStart, run.HitEnd - hitStart, run.Min, run.Max);
                 }
                 cachedRanges[i] = new HitMonotonicRange(r.HitStart - hitStart, r.HitEnd - hitStart, dstStart, runDst, r.Axis);
             }
@@ -1886,25 +2066,49 @@ public sealed partial class RenderPipeline
 
         // 条目是本次遍历按当前层叠结构产生的：元数据以本次为准，下次即可直接重放。
         bool isComplete = ContainsRect(_cull, b.Ink);
-        cache.Set(cache.ForList, entries, startClip, startClipShape, _recordedUnits + _reusedUnits - unitsStart, _layeringSerial,
-            new Point(b.Border.X, b.Border.Y), hasInnerClip, isComplete, cachedRanges, cachedRuns,
-            localClipList?.ToArray(), localRadiiList?.ToArray());
+        cache.CommitEntries(count, localClipCount, localRadiiCount, rangeCount, totalRuns,
+            startClip, startClipShape, _recordedUnits + _reusedUnits - unitsStart, _layeringSerial,
+            new Point(b.Border.X, b.Border.Y), hasInnerClip, isComplete);
     }
 
-    int AppendHitClips(HitClip[] localClips)
+    int AppendHitClips(ReadOnlySpan<HitClip> localClips)
     {
         int baseIdx = _hitClips.Count;
         System.Runtime.InteropServices.CollectionsMarshal.SetCount(_hitClips, baseIdx + localClips.Length);
-        localClips.AsSpan().CopyTo(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hitClips).Slice(baseIdx));
+        localClips.CopyTo(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hitClips).Slice(baseIdx));
         return baseIdx;
     }
 
-    int AppendHitRadii(HitRadii[] localRadii)
+    int AppendHitRadii(ReadOnlySpan<HitRadii> localRadii)
     {
         int baseIdx = _hitRadii.Count;
         System.Runtime.InteropServices.CollectionsMarshal.SetCount(_hitRadii, baseIdx + localRadii.Length);
-        localRadii.AsSpan().CopyTo(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hitRadii).Slice(baseIdx));
+        localRadii.CopyTo(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hitRadii).Slice(baseIdx));
         return baseIdx;
+    }
+
+    // 定高列表行常用 overflow:clip。仅单元本身使用外部裁剪，全部后代共用完整的矩形边框盒。
+    // 仅在新旧边框均完整可见时平移。保留滚动条命中、圆角、多层及局部裁剪的遍历路径。
+    bool CanMoveBorderClip(RenderBox b, UnitHitCache cache, float dx, float dy)
+    {
+        if (cache.LocalClipCount != 2 || !_hitClipShape.IsRect || !ClipsOverflow(b.Style!)
+            || !ContainsRect(_hitClip, b.Border) || !ContainsRect(_cull, b.Ink)) return false;
+        var clips = cache.LocalClipsSpan;
+        ref readonly var inner = ref clips[1];
+        if (!clips[0].Clip.Equals(_hitClip) || !clips[0].ClipShape.IsRect || !inner.ClipShape.IsRect
+            || !inner.Clip.Offset(dx, dy).Equals(b.Border)) return false;
+        var entries = cache.EntriesSpan;
+        if (entries.Length < 2 || !ReferenceEquals(entries[0].Element, b.Element)
+            || entries[0].ClipIndex != 0 || entries[0].ScrollbarAxis != 0) return false;
+        // 分数缩放下，旧位置加滚动差值可能与重新取整的边界相差一个浮点单位。
+        // 即使绘制像素相同，恰落在边界的指针也可能命中不同元素。
+        for (int i = 1; i < entries.Length; i++)
+        {
+            ref readonly var hit = ref entries[i];
+            if (hit.ClipIndex != 1 || hit.ScrollbarAxis != 0
+                || !hit.ShapeRect.Offset(dx, dy).Equals(hit.Element.BoundingRect)) return false;
+        }
+        return true;
     }
 
     /// <summary>
@@ -1916,14 +2120,15 @@ public sealed partial class RenderPipeline
     {
         if (GetHitCache(b) is not { } cache) return false;
         // 尚未物化（录制时只留下元数据）：调用方完整遍历一次，再由 MaterializeHits 填充缓存。
-        if (cache.Entries is not { } replay) return false;
+        if (!cache.HasEntries) return false;
+        var replay = cache.EntriesSpan;
         if (cache.LayeringSerial != _layeringSerial) return false;
         if (_hitSpace is not null || !_hitClip.Equals(cache.StartClip) || !_hitClipShape.Equals(cache.StartClipShape)) return false;
         float dx = b.Border.X - cache.Origin.X;
         float dy = b.Border.Y - cache.Origin.Y;
         bool moved = dx != 0f || dy != 0f;
-        // 存在内部裁剪、绝对内容或物化时有后代被裁剪的单元在平移后必须退回遍历重建，其余局部原点单元可直接平移重放。
-        if (moved && (!b.CacheLocalOrigin || b.CacheAbsoluteContent || cache.HasInnerClip || !cache.IsComplete)) return false;
+        if (moved && (!b.CacheLocalOrigin || b.CacheAbsoluteContent || !cache.IsComplete
+            || cache.HasInnerClip && !CanMoveBorderClip(b, cache, dx, dy))) return false;
         // 滚动条像素搬移快路径需要知道候选容器在命中表中的位置：与遍历时一样，取第一个属于它的普通条目。
         if (_shiftCandidateHitIndex < 0 && _shiftCandidate is { } sc)
         {
@@ -1938,8 +2143,10 @@ public sealed partial class RenderPipeline
             }
         }
         int hitBase = _hits.Count;
-        if (cache.MonotonicRanges is { } cr && cache.MonotonicRuns is { } cRuns)
+        if (cache.MonotonicRangeCount > 0)
         {
+            var cr = cache.MonotonicRangesSpan;
+            var cRuns = cache.MonotonicRunsSpan;
             if (!moved)
             {
                 int runBase = _hitRuns.Count;
@@ -1970,9 +2177,11 @@ public sealed partial class RenderPipeline
                 }
             }
         }
-        int clipBase = cache.LocalClips is { } lc ? AppendHitClips(lc) : CurrentHitClipIndex();
-        int radiiBase = cache.LocalRadii is { } lr ? AppendHitRadii(lr) : 0;
-        bool hasLocalClips = cache.LocalClips is not null;
+        bool hasLocalClips = cache.LocalClipCount > 0;
+        int clipBase = hasLocalClips ? AppendHitClips(cache.LocalClipsSpan) : CurrentHitClipIndex();
+        if (moved && hasLocalClips)
+            _hitClips[clipBase + 1] = new HitClip(b.Border, default);
+        int radiiBase = cache.LocalRadiiCount > 0 ? AppendHitRadii(cache.LocalRadiiSpan) : 0;
         int oldCount = _hits.Count;
         System.Runtime.InteropServices.CollectionsMarshal.SetCount(_hits, oldCount + replay.Length);
         var dstSpan = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hits).Slice(oldCount);
@@ -1992,7 +2201,7 @@ public sealed partial class RenderPipeline
             {
                 ref readonly var h = ref replay[i];
                 int ri = h.RadiiIndex == 0 ? 0 : radiiBase + h.RadiiIndex;
-                dstSpan[i] = new HitEntry(h.Element, h.ShapeRect.Offset(dx, dy), clipBase, ri, h.PointerEventsNone, null, 0);
+                dstSpan[i] = new HitEntry(h.Element, h.ShapeRect.Offset(dx, dy), clipBase + h.ClipIndex, ri, h.PointerEventsNone, null, 0);
             }
         }
         _reusedUnits += cache.NestedUnits;
@@ -2916,14 +3125,18 @@ public sealed partial class RenderPipeline
             // 自适应防抖动：连续 ≥3 帧都在刚录完后的紧邻帧立即失效、且本帧再次标脏的普通元素直接平铺录进父单元，
             // 省去子 DrawingContext 租借、DisplayList/数组分配与嵌套 Save/Translate/DrawDisplayList/Restore。
             // 一旦本帧不再脏（动画/刷新停止），立刻清零 PaintChurn 并恢复单元缓存。
-            if (b.PaintChurn >= 3 && CurrentLayer is null)
+            // 密集更新时，比例文本和等宽文本可交替使同一父单元失效。脏单元直录，干净单元仍走缓存。
+            if ((b.PaintChurn >= 3 || (_denseTextPaintSerial == _paintSerial
+                && ((b.Element.DirtyFlags | b.Element.DescendantDirtyFlags) & ElementDirtyFlags.LiveText) != 0))
+                && CurrentLayer is null)
             {
                 bool dirtyNow = b.DirtySerial == _paintSerial
                     || ((b.Element.DirtyFlags | b.Element.DescendantDirtyFlags) & DirtyMasks.Repaint) != 0;
                 if (dirtyNow)
                 {
-                    if (b.Cache is not null) { b.Cache = null; b.HitCache = null; }
-                    b.CacheSerial = _paintSerial;
+                    int clipIndex = -1;
+                    if (_denseTextPaintSerial == _paintSerial && TryPaintTextPair(b, ref clipIndex)) return;
+                    MarkDirectlyRecorded(b);
                     PaintElementBody(b);
                     return;
                 }
@@ -2934,6 +3147,50 @@ public sealed partial class RenderPipeline
         else PaintElementBody(b);
     }
 
+    static void MarkDirectlyRecorded(RenderBox b)
+    {
+        // 无缓存时序号没有读者，写它反而会给每个直录盒分配一个缓存对象。
+        if (b.Cache is null) return;
+        b.Cache = null;
+        b.HitCache = null;
+    }
+
+    // 两个盒都将直接录入当前单元时，省去单子树的层叠扫描、裁剪和缓存分派。
+    // 同一组兄弟共享祖先裁剪，命中顺序仍是父在前、文字在后。高亮、选区仍走 PaintParagraph。
+    internal int TextPairsRecorded { get; private set; }
+
+    bool TryPaintTextPair(RenderBox b, ref int clipIndex)
+    {
+        if (!b.HasPlainFlowStyle || !b.CanPaintPlainFlow || b.Kind != BoxKind.Container || b.Paragraph is not null
+            || b.Element.ChildCount != 1 || b.Flow?.OwnBoxes is not null || _hasTableBoxes
+            || _markers.Count != 0 || _generated.Count != 0 || _shiftCandidate is not null
+            || b.Element._children[0] is not TextElement { ChildCount: 0, Render: { HasBox: true, Kind: BoxKind.Paragraph,
+                HasPlainFlowStyle: true, CanPaintPlainFlow: true } child } text
+            || child.DirtySerial != _paintSerial || (text.DirtyFlags & ElementDirtyFlags.LiveText) == 0)
+            return false;
+        if (Culled(b)) return true;
+        TextPairsRecorded++;
+        MarkDirectlyRecorded(b);
+        if (clipIndex < 0) clipIndex = CurrentHitClipIndex();
+        PaintPlainDecoration(b, b.Style!, _dc!, clipIndex);
+        if (!Culled(child))
+        {
+            MarkDirectlyRecorded(child);
+            PaintPlainDecoration(child, child.Style!, _dc!, clipIndex);
+            if (child.Paragraph is { HasRareState: false, IsEmpty: false, LiveTextSlotId: > 0 } para
+                && text.HasTextBinding && ReuseRootDisplayListBuffer && !_buildLayerTree && !_recordingSnapshot
+                && _transformDepth == 0 && _root?.Selection is { HasSelection: false } selection
+                && text.HighlightSpans is not { Count: > 0 }
+                && (!selection.HasHighlights || !selection.TryGetHighlightsForBox(text, out _, out _)))
+            {
+                para.Layout.Layout(child.ContentWidth + TextParagraph.WidthSlack);
+                if (TryDrawLiveTextSlot(para, ContentOrigin(child))) return true;
+            }
+            PaintParagraph(child, child.Style!);
+        }
+        return true;
+    }
+
     /// <summary>背景边框 → 内容（段落文本、替换内容或子元素）→ 轮廓。</summary>
     void PaintElementBody(RenderBox b)
     {
@@ -2941,6 +3198,21 @@ public sealed partial class RenderPipeline
         PaintContent(b);
         PaintScrollbars(b);
         PaintOutline(b);
+    }
+
+    static bool CheckPlainDecoration(RenderBox b, ComputedStyle s)
+    {
+        if (!(s.BackgroundImage.IsNone && s.BoxShadow.IsNone
+            && s.BorderTopStyle is CssLineStyle.None or CssLineStyle.Hidden
+            && s.BorderRightStyle is CssLineStyle.None or CssLineStyle.Hidden
+            && s.BorderBottomStyle is CssLineStyle.None or CssLineStyle.Hidden
+            && s.BorderLeftStyle is CssLineStyle.None or CssLineStyle.Hidden
+            && !BoxPainter.HasBorderImage(s)
+            && s.BorderTopLeftRadius.IsZero && s.BorderTopRightRadius.IsZero
+            && s.BorderBottomRightRadius.IsZero && s.BorderBottomLeftRadius.IsZero
+            && s.BackgroundClip.GetRepeated(0) is CssBackgroundClip.BorderBox or CssBackgroundClip.PaddingBox)) return false;
+        if (!s.IsAnimatedSample) b.NotePlainDecoration();
+        return true;
     }
 
     void PaintDecorations(RenderBox b, bool isRoot)
@@ -2953,31 +3225,37 @@ public sealed partial class RenderPipeline
         if (!isRoot && visible && _suppress == 0
             && (!_tableLayout || !IsTablePartDisplay(s.Display))
             && _dc is { } fastDc
-            && s.BackgroundImage.IsNone && s.BoxShadow.IsNone
-            && s.BorderTopStyle is CssLineStyle.None or CssLineStyle.Hidden
-            && s.BorderRightStyle is CssLineStyle.None or CssLineStyle.Hidden
-            && s.BorderBottomStyle is CssLineStyle.None or CssLineStyle.Hidden
-            && s.BorderLeftStyle is CssLineStyle.None or CssLineStyle.Hidden
-            && !BoxPainter.HasBorderImage(s)
-            && s.BorderTopLeftRadius.IsZero && s.BorderTopRightRadius.IsZero
-            && s.BorderBottomRightRadius.IsZero && s.BorderBottomLeftRadius.IsZero
-            && s.BackgroundClip.GetRepeated(0) is CssBackgroundClip.BorderBox or CssBackgroundClip.PaddingBox)
+            && (b.HasPlainDecoration || CheckPlainDecoration(b, s)))
         {
-            var bgColor = s.ResolveColor(s.BackgroundColor);
-            if (bgColor.IsTransparent || bgColor.IsOpaque)
+            PaintPlainDecoration(b, s, fastDc, CurrentHitClipIndex());
+            if (_shiftCandidateHitIndex < 0 && _shiftCandidate is { } sc && ReferenceEquals(b.Element, sc.Element))
             {
-                var border = b.Border;
-                if (!bgColor.IsTransparent && (border.Width > 0 || border.Height > 0))
-                    fastDc.FillRect(border, bgColor);
-                AddRectHit(b.Element, border, s.PointerEvents == CssPointerEvents.None);
-                if (_shiftCandidateHitIndex < 0 && _shiftCandidate is { } sc && ReferenceEquals(b.Element, sc.Element))
-                {
-                    _shiftCandidateHitIndex = _hits.Count - 1;
-                    _paintSideEffectSerial++;
-                }
-                return;
+                _shiftCandidateHitIndex = _hits.Count - 1;
+                _paintSideEffectSerial++;
             }
+            return;
         }
+        PaintComplexDecorations(b, s, isRoot, visible);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    void PaintPlainDecoration(RenderBox b, ComputedStyle s, DrawingContext dc, int clipIndex)
+    {
+        var bgColor = s.ResolveColor(s.BackgroundColor);
+        if (!bgColor.IsTransparent && !bgColor.IsOpaque)
+        {
+            PaintComplexDecorations(b, s, false, true);
+            return;
+        }
+        var border = b.Border;
+        if (!bgColor.IsTransparent && (border.Width > 0 || border.Height > 0))
+            dc.FillRect(border, bgColor);
+        _hits.Add(new HitEntry(b.Element, border, clipIndex, 0, s.PointerEvents == CssPointerEvents.None, _hitSpace));
+    }
+
+    // 分离复杂背景、表格与圆角的临时结构，纯色短路径无需为它们预留栈空间。
+    void PaintComplexDecorations(RenderBox b, ComputedStyle s, bool isRoot, bool visible)
+    {
         RoundRect cachedOuter = default;
         bool hasCachedOuter = false;
         if (visible && _suppress == 0)
@@ -3233,6 +3511,8 @@ public sealed partial class RenderPipeline
                     // 组内的原子行内盒由组绘制（RenderPipeline.InlineEffects.cs）
                     RenderBox? pending = null;
                     int atomicCursor = 0;
+                    bool pairs = _denseTextPaintSerial == _paintSerial && CanBeUnit() && CurrentLayer is null;
+                    int clipIndex = -1;
                     for (int i = 0; i < ch.Count; i++)
                     {
                         var cb = ch[i].Render;
@@ -3253,6 +3533,7 @@ public sealed partial class RenderPipeline
                             }
                             continue;
                         }
+                        if (pairs && pending is null && cb.DirtySerial == _paintSerial && TryPaintTextPair(cb, ref clipIndex)) continue;
                         if (IsLayered(cb)) continue;
                         if (pending?.Paragraph is { Effects: not null } pp && AtomicLabelOf(pp, cb, ref atomicCursor) >= 0) continue;
                         PaintElement(cb);
@@ -3303,6 +3584,8 @@ public sealed partial class RenderPipeline
         if (start >= count) return;
 
         bool recordHitRuns = _hitSpace is null;
+        bool pairs = _denseTextPaintSerial == _paintSerial && CanBeUnit() && CurrentLayer is null;
+        int clipIndex = -1;
         int rangeHitStart = _hits.Count;
         List<HitMonotonicRun>? localRuns = recordHitRuns ? RentHitRunScratch() : null;
         try
@@ -3316,7 +3599,7 @@ public sealed partial class RenderPipeline
                     var ink = cb.Ink;
                     if (ink.Top >= cullBottom) break;
                     int childHitStart = _hits.Count;
-                    PaintElement(cb);
+                    if (!pairs || cb.DirtySerial != _paintSerial || !TryPaintTextPair(cb, ref clipIndex)) PaintElement(cb);
                     if (localRuns is not null && _hits.Count > childHitStart)
                         localRuns.Add(new HitMonotonicRun(childHitStart, _hits.Count, ink.Top, ink.Bottom));
                 }
@@ -3330,7 +3613,7 @@ public sealed partial class RenderPipeline
                     var ink = cb.Ink;
                     if (ink.Left >= cullRight) break;
                     int childHitStart = _hits.Count;
-                    PaintElement(cb);
+                    if (!pairs || cb.DirtySerial != _paintSerial || !TryPaintTextPair(cb, ref clipIndex)) PaintElement(cb);
                     if (localRuns is not null && _hits.Count > childHitStart)
                         localRuns.Add(new HitMonotonicRun(childHitStart, _hits.Count, ink.Left, ink.Right));
                 }
@@ -3359,6 +3642,15 @@ public sealed partial class RenderPipeline
         var fx = para.Effects;
         PaintInlineOutlines(b, fx?.DecoLabels, -1);
         if (fx is not null) PaintInlineGroups(b, para, fx, -1);
+    }
+
+    bool TryDrawLiveTextSlot(TextParagraph para, Point origin)
+    {
+        var liveSlot = _visualSlots.GetTextSlot(para.LiveTextSlotId);
+        if (!para.Layout.TryWriteLiveTextSlot(origin, liveSlot)) return false;
+        para.LiveTextOrigin = origin;
+        _dc!.DrawLiveTextSlot(para.LiveTextSlotId, para.LiveTextSlotGeneration, liveSlot.LocalBounds.Offset(liveSlot.Origin.X, liveSlot.Origin.Y));
+        return true;
     }
 
     void PaintParagraph(RenderBox b, ComputedStyle style)
@@ -3404,7 +3696,7 @@ public sealed partial class RenderPipeline
                 && !para.HasRareState
                 && b.Element is TextElement liveTe
                 && liveTe.HasTextBinding
-                && liveTe.Children.Count == 0
+                && liveTe.ChildCount == 0
                 && _incremental
                 && ReuseRootDisplayListBuffer
                 && !_buildLayerTree
@@ -3413,13 +3705,7 @@ public sealed partial class RenderPipeline
             {
                 if (para.LiveTextSlotId == 0)
                     para.LiveTextSlotId = _visualSlots.AllocateTextSlot(out para.LiveTextSlotGeneration);
-                var liveSlot = _visualSlots.GetTextSlot(para.LiveTextSlotId);
-                if (tl.TryWriteLiveTextSlot(origin, liveSlot))
-                {
-                    para.LiveTextOrigin = origin;
-                    _dc.DrawLiveTextSlot(para.LiveTextSlotId, para.LiveTextSlotGeneration, liveSlot.LocalBounds.Offset(liveSlot.Origin.X, liveSlot.Origin.Y));
-                    return;
-                }
+                if (TryDrawLiveTextSlot(para, origin)) return;
                 _visualSlots.FreeTextSlot(para.LiveTextSlotId);
                 para.LiveTextSlotId = 0;
                 para.LiveTextSlotGeneration = 0;

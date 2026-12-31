@@ -40,6 +40,35 @@ public class CalendarTests
     // ------------------------------------------------------------ structure and semantics
 
     [Fact]
+    public void Calendar_custom_day_content_keeps_cell_controls_and_outside_month_context()
+    {
+        DateTime? selected = null;
+        var h = Harness(() => new Calendar
+        {
+            DefaultDisplayDate = January2026,
+            Culture = new CultureInfo("en-US"),
+            SelectedDateChanged = value => selected = value,
+            Children =
+            [
+                new CalendarNavigation(),
+                new CalendarGrid
+                {
+                    CellClass = "size-10",
+                    DayContent = (date, inMonth) => new UIText(inMonth ? $"{date.Day} $100" : "Outside"),
+                },
+            ],
+        });
+        var day = Day(h, "1/15/2026");
+        Assert.Equal("15 $100", day.TextContent);
+        Assert.Equal("Outside", Day(h, "12/30/2025").TextContent);
+        Assert.True(day.HasClass("size-10"));
+        Assert.True(Slot(h, "calendar-weekday")!.HasClass("size-10"));
+        h.Click(day);
+        Assert.Equal(new DateTime(2026, 1, 15), selected);
+        Assert.Equal("true", A(Day(h, "1/15/2026"), "aria-selected"));
+    }
+
+    [Fact]
     public void Calendar_renders_a_localized_grid_with_roles_and_day_state()
     {
         var h = Harness(() => new Calendar
@@ -364,7 +393,7 @@ public class CalendarTests
         var h = Harness(() => new Calendar
         {
             SelectionMode = CalendarSelectionMode.Range,
-            DefaultMonth = January2026,
+            DefaultDisplayDate = January2026,
             Culture = new CultureInfo("en-US"),
             RangeChanged = (s, e) => { start = s; end = e; },
         });
@@ -405,7 +434,7 @@ public class CalendarTests
         var h = Harness(() => new Calendar
         {
             SelectionMode = CalendarSelectionMode.Range,
-            DefaultMonth = January2026,
+            DefaultDisplayDate = January2026,
             Culture = new CultureInfo("en-US"),
             RangeChanged = (s, e) => { start = s; end = e; },
         });
@@ -431,23 +460,23 @@ public class CalendarTests
     }
 
     [Fact]
-    public void Calendar_range_mode_honors_the_disabled_predicate_and_from_to_aliases()
+    public void Calendar_range_mode_honors_the_disabled_predicate_and_date_bounds()
     {
         DateTime? start = null, end = null;
         var h = Harness(() => new Calendar
         {
             SelectionMode = CalendarSelectionMode.Range,
-            DefaultMonth = January2026,
+            DefaultDisplayDate = January2026,
             Culture = new CultureInfo("en-US"),
-            FromDate = new DateTime(2026, 1, 5),
-            ToDate = new DateTime(2026, 1, 25),
-            IsDateDisabled = date => date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday,
+            MinDate = new DateTime(2026, 1, 5),
+            MaxDate = new DateTime(2026, 1, 25),
+            DisabledDates = date => date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday,
             RangeChanged = (s, e) => { start = s; end = e; },
         });
 
         Assert.Equal("true", A(Day(h, "1/17/2026"), "aria-disabled")); // Saturday
-        Assert.Equal("true", A(Day(h, "1/3/2026"), "aria-disabled"));  // before FromDate
-        Assert.Equal("true", A(Day(h, "1/26/2026"), "aria-disabled")); // after ToDate
+        Assert.Equal("true", A(Day(h, "1/3/2026"), "aria-disabled"));  // before MinDate
+        Assert.Equal("true", A(Day(h, "1/26/2026"), "aria-disabled")); // after MaxDate
         Assert.Equal("false", A(Day(h, "1/16/2026"), "aria-disabled"));
 
         h.Click(Day(h, "1/17/2026"));
@@ -465,8 +494,8 @@ public class CalendarTests
         DateTime? reported = null;
         var h = Harness(() => new Calendar
         {
-            Month = new DateTime(2026, 1, 1),
-            MonthChanged = month => reported = month,
+            DisplayDate = new DateTime(2026, 1, 1),
+            DisplayDateChanged = month => reported = month,
             Culture = new CultureInfo("en-US"),
         });
 
@@ -475,7 +504,7 @@ public class CalendarTests
         h.Click(Slot(h, "calendar-next-month")!);
 
         Assert.Equal(new DateTime(2026, 2, 1), reported);
-        // The parent did not update Month, so the calendar stays on the controlled month.
+        // The parent did not update DisplayDate, so the calendar stays on the controlled month.
         Assert.Equal("January 2026", Slot(h, "calendar-caption")!.TextContent);
     }
 
@@ -488,7 +517,7 @@ public class CalendarTests
         var h = Harness(() => new Calendar
         {
             SelectionMode = CalendarSelectionMode.Multiple,
-            DefaultMonth = January2026,
+            DefaultDisplayDate = January2026,
             Culture = new CultureInfo("en-US"),
             SelectedDatesChanged = dates => selected = dates,
         });
@@ -516,7 +545,7 @@ public class CalendarTests
         {
             NumberOfMonths = 2,
             ShowOutsideDays = false,
-            DefaultMonth = January2026,
+            DefaultDisplayDate = January2026,
             Culture = new CultureInfo("en-US"),
         });
 
@@ -541,7 +570,7 @@ public class CalendarTests
         var h = Harness(() => new Calendar
         {
             CaptionLayout = CalendarCaptionLayout.Dropdown,
-            DefaultMonth = January2026,
+            DefaultDisplayDate = January2026,
             Culture = new CultureInfo("en-US"),
         });
 

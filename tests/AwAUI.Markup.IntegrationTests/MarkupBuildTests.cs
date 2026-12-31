@@ -212,4 +212,81 @@ public class MarkupBuildTests
         Assert.True(pic.Document!.HasViewBox);
         Assert.Empty(pic.Document.Diagnostics);
     }
+
+    [Fact]
+    public void Component_ref_in_real_build_binds_and_clears_live_component_instance()
+    {
+        var root = new UIRoot();
+        var host = new ComponentRefHost();
+        root.Mount(host);
+        root.RunFrame();
+
+        Assert.NotNull(host.LiveCounter);
+        Assert.True(host.LiveCounter!.IsMounted);
+        Assert.Equal("引用：0", Find(root, "value").TextContent);
+
+        host.Show.Value = false;
+        root.RunFrame();
+        Assert.Null(host.LiveCounter);
+    }
+
+    [Fact]
+    public void Internal_sealed_awaui_component_compiles_and_mounts_in_real_build()
+    {
+        Assert.True(typeof(InternalScreen).IsNotPublic);
+        Assert.True(typeof(InternalScreen).IsSealed);
+        var root = new UIRoot();
+        root.Mount(new InternalScreen { Data = new InternalBadgeData("OK", "Private API") });
+        root.RunFrame();
+        Assert.Equal("OK", Find(root, "internal-code").TextContent);
+        Assert.Equal("Private API", Find(root, "internal-label").TextContent);
+    }
+
+    [Fact]
+    public void Node_helper_container_tag_receives_markup_children_in_real_build()
+    {
+        var root = new UIRoot();
+        root.Mount(new HelperContainer { Heading = "Columns" });
+        root.RunFrame();
+        var col = Find(root, "helper-column");
+        Assert.Equal("display: flex; flex-direction: column; gap: 10px", col.GetAttribute("style"));
+        Assert.Equal("Columns", Find(root, "helper-heading").TextContent);
+        Assert.Equal("Wrapped via C# Node helper", Find(root, "helper-detail").TextContent);
+    }
+
+    [Fact]
+    public void Linked_awaui_files_auto_discover_markup_styles_and_ancestor_imports_in_real_build()
+    {
+        // 1. 仅通过 <Compile Include="...\LinkedBooksScreen.awaui.cs" /> 链接：
+        //    自动发现同目录 LinkedBooksScreen.awaui、伴生 LinkedBooksScreen.awaui.css 与两层祖先 _Imports.awaui
+        Assert.True(typeof(LinkedAppHost.Screens.LinkedBooksScreen).IsNotPublic);
+        Assert.Contains($".linked-books[{LinkedAppHost.Screens.LinkedBooksScreen.__StyleScope}]",
+            LinkedAppHost.Screens.LinkedBooksScreen.StyleSheetSource);
+        var root1 = new UIRoot();
+        root1.Mount(new LinkedAppHost.Screens.LinkedBooksScreen { Book = new LinkedAppHost.ScreenModels.BookEntry("Isaiah") });
+        root1.RunFrame();
+        Assert.Equal("Isaiah", Find(root1, "linked-chip").TextContent);
+        Assert.Equal("Proverbs", Find(root1, "linked-book-extra").TextContent);
+
+        // 2. 通过 <AwAUIMarkupSourceDir Include="...\StandaloneDir" RootNamespace="LinkedAppHost.Standalone" />：
+        //    自动发现子目录中的独立 .awaui（无 .awaui.cs）、推导子命名空间并继承外层 _Imports.awaui
+        var root2 = new UIRoot();
+        root2.Mount(new LinkedAppHost.Standalone.Sub.LinkedTopicScreen());
+        root2.RunFrame();
+        Assert.Equal("Topic", Find(root2, "linked-chip").TextContent);
+
+        // 3. 仅手动 <AdditionalFiles Include="...\ManualDir\LinkedManualScreen.awaui" />（未手写 _Imports.awaui）：
+        //    仍自动发现祖先目录 _Imports.awaui
+        var root3 = new UIRoot();
+        root3.Mount(new LinkedAppHost.Manual.LinkedManualScreen());
+        root3.RunFrame();
+        Assert.Equal("Manual", Find(root3, "linked-chip").TextContent);
+
+        // 4. 属性形式 <AwAUIMarkupSourceDir>...\PropDir</AwAUIMarkupSourceDir>：
+        //    同样自动纳入 .awaui 并沿目录向上继承 _Imports.awaui
+        var root4 = new UIRoot();
+        root4.Mount(new LinkedAppHost.FromProperty.PropDirScreen());
+        root4.RunFrame();
+        Assert.Equal("PropDir", Find(root4, "linked-chip").TextContent);
+    }
 }

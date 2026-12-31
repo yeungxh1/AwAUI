@@ -40,7 +40,7 @@ internal static class GlobalImports
     public static bool IsImportsFile(string path) =>
         FileNameFrom(path).Equals(FileName, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>解析一个 <c>_Imports.awaui</c>：只取可导入命名空间的 <c>@using</c>（忽略别名与 <c>static</c>）。</summary>
+    /// <summary>解析一个 <c>_Imports.awaui</c>：收集命名空间与 <c>static</c> 导入（忽略别名 <c>=</c>）。</summary>
     public static ImportFile Create(string path, string text)
     {
         var usings = new List<string>();
@@ -50,8 +50,9 @@ internal static class GlobalImports
         foreach (var item in analysis.NormalizedRoot.Items)
         {
             if (item is not DirectiveSyntax { DirectiveKind: DirectiveKind.Using } d) continue;
-            if (d.Value.IndexOf('=') >= 0 || d.Value.StartsWith("static ", StringComparison.Ordinal)) continue;
-            if (seen.Add(d.Value.Trim())) usings.Add(d.Value.Trim());
+            if (d.Value.IndexOf('=') >= 0) continue;
+            string trimmed = d.Value.Trim();
+            if (trimmed.Length > 0 && seen.Add(trimmed)) usings.Add(trimmed);
         }
         return new ImportFile(DirectoryOf(path), new EquatableArray<string>(usings));
     }
@@ -77,10 +78,62 @@ internal static class GlobalImports
         return new EquatableArray<string>(usings);
     }
 
-    /// <summary>规范化：<c>\</c> → <c>/</c>，去掉文件名与尾随分隔符。</summary>
+    /// <summary>规范化路径：<c>\</c> → <c>/</c>、折叠 <c>.</c> / <c>..</c> 与多余斜杠（不访问文件系统，兼容 Roslyn RS1035）。</summary>
+    internal static string CanonicalizePath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return "";
+        string normalized = path.Replace('\\', '/');
+        string prefix = "";
+        int start = 0;
+        if (normalized.StartsWith("//", StringComparison.Ordinal))
+        {
+            prefix = "//";
+            start = 2;
+        }
+        else if (normalized.Length >= 2 && normalized[1] == ':' && ((normalized[0] >= 'a' && normalized[0] <= 'z') || (normalized[0] >= 'A' && normalized[0] <= 'Z')))
+        {
+            bool rooted = normalized.Length >= 3 && normalized[2] == '/';
+            prefix = rooted ? normalized.Substring(0, 3) : normalized.Substring(0, 2);
+            start = prefix.Length;
+        }
+        else if (normalized[0] == '/')
+        {
+            prefix = "/";
+            start = 1;
+        }
+
+        bool isRooted = prefix.Length > 0 && prefix[prefix.Length - 1] == '/';
+        var parts = new List<string>();
+        int i = start;
+        while (i < normalized.Length)
+        {
+            while (i < normalized.Length && normalized[i] == '/') i++;
+            if (i >= normalized.Length) break;
+            int j = i;
+            while (j < normalized.Length && normalized[j] != '/') j++;
+            string seg = normalized.Substring(i, j - i);
+            i = j;
+            if (seg == ".") continue;
+            if (seg == "..")
+            {
+                if (parts.Count > 0 && parts[parts.Count - 1] != "..")
+                    parts.RemoveAt(parts.Count - 1);
+                else if (!isRooted)
+                    parts.Add("..");
+                continue;
+            }
+            parts.Add(seg);
+        }
+
+        if (parts.Count == 0)
+            return prefix.Length > 0 ? prefix : ".";
+        return prefix + string.Join("/", parts);
+    }
+
+    /// <summary>规范化：<c>\</c> → <c>/</c>、折叠 <c>.</c>/<c>..</c>，去掉文件名与尾随分隔符。</summary>
     static string DirectoryOf(string path)
     {
-        string normalized = path.Replace('\\', '/');
+        string normalized = CanonicalizePath(path);
         int slash = normalized.LastIndexOf('/');
         return slash <= 0 ? "" : normalized.Substring(0, slash);
     }

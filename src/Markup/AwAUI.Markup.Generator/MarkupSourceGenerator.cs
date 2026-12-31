@@ -59,17 +59,21 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
             .Combine(settings)
             .Combine(imports)
             .Combine(componentStyles)
+            .Combine(context.AnalyzerConfigOptionsProvider)
             .Select(static (pair, ct) =>
             {
-                var file = pair.Left.Left.Left;
-                var projectSettings = pair.Left.Left.Right;
-                var globalUsings = GlobalImports.Collect(file.Path, pair.Left.Right);
-                var (scoped, global) = ComponentStylesFor(file.Path, pair.Right);
+                var file = pair.Left.Left.Left.Left;
+                var projectSettings = pair.Left.Left.Left.Right;
+                var globalUsings = GlobalImports.Collect(file.Path, pair.Left.Left.Right);
+                var (scoped, global) = ComponentStylesFor(file.Path, pair.Left.Right);
+                var fileOptions = pair.Right.GetOptions(file);
+                fileOptions.TryGetValue("build_metadata.AdditionalFiles.AwAUIMarkupSourceDir", out var sourceDir);
+                fileOptions.TryGetValue("build_metadata.AdditionalFiles.AwAUIMarkupRootNamespace", out var sourceRootNs);
                 return FileInput.Create(file.Path, file.GetText(ct)?.ToString() ?? "", projectSettings,
-                    globalUsings, scoped, global);
+                    globalUsings, scoped, global, sourceDir, sourceRootNs);
             });
 
-        var declarations = inputs.Select(static (input, ct) => Declare(input, ct));
+        var declarations = inputs.Select(static (input, ct) => MarkupDeclarations.Declare(input, ct));
 
         var resolved = declarations.Collect()
             .Combine(context.CompilationProvider)
@@ -90,7 +94,7 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
         path.EndsWith(".awaui.css", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".awaui.global.css", StringComparison.OrdinalIgnoreCase);
 
-    internal static string NormalizePath(string path) => path.Replace('\\', '/');
+    internal static string NormalizePath(string path) => GlobalImports.CanonicalizePath(path);
 
     /// <summary>为 <paramref name="markupPath"/> 找到同名的作用域 / 全局样式文件内容。</summary>
     internal static (string? Scoped, string? Global) ComponentStylesFor(
@@ -131,7 +135,7 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
             ? string.Equals(hotReloadHooks!.Trim(), "true", StringComparison.OrdinalIgnoreCase)
             : string.Equals(configuration?.Trim(), "Debug", StringComparison.OrdinalIgnoreCase);
         bool hoistStatic = !string.Equals(hoistStaticSubtrees?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
-        return new ProjectSettings(SanitizeNamespace(root!.Trim()), string.IsNullOrWhiteSpace(dir) ? null : dir,
+        return new ProjectSettings(MarkupDeclarations.SanitizeNamespace(root!.Trim()), string.IsNullOrWhiteSpace(dir) ? null : dir,
             ParseNamespaces(namespaces), ParseBuiltInNamespaces(builtIns), minify, direct, hrHooks, hoistStatic);
     }
 
@@ -160,124 +164,6 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
             list.Add(ns);
         }
         return new EquatableArray<string>(list);
-    }
-
-    /// <summary>
-    /// 根命名空间逐段转为合法标识符：SDK 的默认值只把项目名中的空格换成 <c>_</c>（<c>my-app</c> 仍是 <c>my-app</c>），
-    /// 程序集名也可能含 <c>-</c>。空段被丢弃。
-    /// </summary>
-    internal static string SanitizeNamespace(string ns)
-    {
-        var sb = new StringBuilder(ns.Length);
-        foreach (var part in ns.Split('.'))
-        {
-            string seg = FileInput.SanitizeIdentifier(part.Trim());
-            if (seg.Length == 0) continue;
-            if (sb.Length > 0) sb.Append('.');
-            sb.Append(seg);
-        }
-        return sb.ToString();
-    }
-
-    // ------------------------------------------------------------ 声明阶段
-
-    internal static FileDeclaration Declare(FileInput input, CancellationToken ct)
-    {
-        var analysis = MarkupCompiler.Analyze(input.Text, input.Path);
-        ct.ThrowIfCancellationRequested();
-        string className = Compiler.Analysis.MarkupValidator.ClassNameFromPath(input.Path);
-        string ns = input.DefaultNamespace;
-        string baseType = CSharpEmitter.DefaultBase;
-        var usings = new List<string>();
-        var usingLines = new List<string>();
-        var interfaces = new List<string>();
-        var attributes = new List<string>();
-        var typeParams = new List<string>();
-        var constraints = new List<string>();
-        var injectStubs = new List<(string RawType, string Name, bool IsOptional)>();
-        var seenInjectNames = new HashSet<string>(StringComparer.Ordinal);
-        var code = new StringBuilder();
-        foreach (var item in analysis.NormalizedRoot.Items)
-        {
-            switch (item)
-            {
-                case DirectiveSyntax d:
-                    switch (d.DirectiveKind)
-                    {
-                        case DirectiveKind.Namespace: ns = d.Value; break;
-                        case DirectiveKind.Using:
-                            usingLines.Add(d.Value);
-                            if (d.Value.IndexOf('=') < 0 && !d.Value.StartsWith("static ", StringComparison.Ordinal)) usings.Add(d.Value.Trim());
-                            break;
-                        case DirectiveKind.Inherits: baseType = d.Value; break;
-                        case DirectiveKind.Implements: interfaces.Add(d.Value); break;
-                        case DirectiveKind.Attribute: attributes.Add(d.Value); break;
-                        case DirectiveKind.Inject:
-                            if (Compiler.Analysis.MarkupValidator.TryParseInjectDirective(d.Value, out string rawType, out _, out string propName, out bool isOptional, out _, out _))
-                            {
-                                string norm = propName[0] == '@' ? propName.Substring(1) : propName;
-                                if (seenInjectNames.Add(norm))
-                                    injectStubs.Add((rawType, propName, isOptional));
-                            }
-                            break;
-                        case DirectiveKind.TypeParam:
-                        {
-                            int i = 0;
-                            while (i < d.Value.Length && (char.IsLetterOrDigit(d.Value[i]) || d.Value[i] == '_')) i++;
-                            typeParams.Add(d.Value.Substring(0, i));
-                            string rest = d.Value.Substring(i).Trim();
-                            if (rest.Length > 0) constraints.Add(rest);
-                            break;
-                        }
-                    }
-                    break;
-                case CodeBlockSyntax c:
-                    code.Append(c.Code).Append('\n');
-                    break;
-            }
-        }
-        // _Imports.awaui 的导入：写在文件自身的 @using 之后，因此文件中的显式 using 优先
-        foreach (var u in input.GlobalUsings)
-        {
-            usingLines.Add(u);
-            usings.Add(u);
-        }
-        int explicitUsingCount = usings.Count;
-        usings.AddRange(CSharpEmitter.DefaultUsings);
-
-        var sb = new StringBuilder();
-        sb.Append("namespace ").Append(ns).Append("\n{\n");
-        var emittedProbeUsings = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var u in CSharpEmitter.DefaultUsings)
-        {
-            emittedProbeUsings.Add(u);
-            sb.Append("using global::").Append(u).Append(";\n");
-        }
-        foreach (var u in usingLines)
-            if (emittedProbeUsings.Add(CSharpEmitter.StripGlobalPrefix(u.Trim())))
-                sb.Append("using ").Append(u).Append(";\n");
-        foreach (var a in attributes)
-            sb.Append(a).Append('\n');
-        sb.Append("public partial class ").Append(className);
-        if (typeParams.Count > 0) sb.Append('<').Append(string.Join(", ", typeParams)).Append('>');
-        sb.Append(" : ").Append(baseType);
-        foreach (var i in interfaces) sb.Append(", ").Append(i);
-        sb.Append('\n');
-        foreach (var c in constraints) sb.Append(c).Append('\n');
-        sb.Append("{\nprivate void ").Append(ComponentResolver.ProbeMethod).Append("() { }\n");
-        foreach (var (rawType, propName, isOptional) in injectStubs)
-        {
-            if (isOptional) sb.Append("#nullable enable\n");
-            sb.Append("protected ").Append(rawType).Append(' ').Append(propName).Append(" { get { return default; } }\n");
-            if (isOptional) sb.Append("#nullable restore\n");
-        }
-        sb.Append(code);
-        sb.Append("\n}\n}\n");
-
-        return new FileDeclaration(input, ns, className, typeParams.Count, sb.ToString(),
-            new EquatableArray<string>(usings), explicitUsingCount,
-            new EquatableArray<string>(CSharpEmitter.CollectComponentTags(analysis.NormalizedRoot)),
-            new EquatableArray<string>(CSharpEmitter.CollectBindTargets(analysis.NormalizedRoot)));
     }
 
     // ------------------------------------------------------------ 生成阶段
@@ -333,26 +219,6 @@ public sealed class MarkupSourceGenerator : IIncrementalGenerator
         var descriptor = MarkupDiagnosticDescriptors.For(d.Code);
         var severity = d.Severity == MarkupSeverity.Error ? DiagnosticSeverity.Error : DiagnosticSeverity.Warning;
         return Diagnostic.Create(descriptor, location, severity, additionalLocations: null, properties: null, d.Message);
-    }
-
-    /// <summary>
-    /// 生成文件的提示名：相对路径中的非法字符替换为 <c>_</c>，附加路径的哈希（区分只有大小写或非法字符不同的路径）；
-    /// 相对路径相同的第 n 个文件（n ≥ 2）再附加 <c>_n</c>（见 <see cref="ComponentResolver"/>）。
-    /// </summary>
-    internal static string HintName(string relativePath, int duplicate = 1)
-    {
-        var sb = new StringBuilder(relativePath.Length + 16);
-        foreach (char c in relativePath)
-            sb.Append((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' ? c : c == '/' ? '.' : '_');
-        uint h = 2166136261;
-        foreach (char c in relativePath)
-        {
-            h ^= c;
-            h *= 16777619;
-        }
-        sb.Append('.').Append(h.ToString("x8", System.Globalization.CultureInfo.InvariantCulture));
-        if (duplicate > 1) sb.Append('_').Append(duplicate.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        return sb.Append(".g.cs").ToString();
     }
 }
 

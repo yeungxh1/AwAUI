@@ -62,7 +62,8 @@ public sealed partial class RenderPipeline
     // 滚动锚定：曾经是可纵向滚动容器的控制器（由 UpdateScrollMetrics 登记；失效的在锚定处理时移除）
     readonly List<ScrollController> _anchorCandidates = new();
     bool _scrollRepaint;
-    bool _scrollInkFull;
+    bool _scrollInkMixed;
+    bool _scrollPerspectiveMoved;
     ScrollbarStyle _scrollbarStyle = ScrollbarStyle.Overlay;
     bool _lastPointerWasTouch;
     readonly List<ScrollController> _scrollDirtyScratch = new();
@@ -93,7 +94,8 @@ public sealed partial class RenderPipeline
 
     /// <summary>
     /// 无相位精确滚轮（高分辨率滚轮、远程桌面等）的窗口级默认平滑动画参数；为 null 时取当前
-    /// <see cref="ScrollPhysics.GetPreciseWheelAnimation"/>（默认按事件间隔在 8–50 ms 间线性插值，首事件 16 ms）。
+    /// <see cref="ScrollPhysics.GetPreciseWheelAnimation"/>（默认按事件间隔在 8–50 ms 间线性插值，首事件 16 ms。
+    /// 浏览器首事件及高频输入直接跟随）。
     /// 容器的 <see cref="ScrollController.PreciseWheelAnimation"/> 优先于本设置。
     /// 当 <see cref="SmoothScrolling"/> 为 false 时不生效；不影响带相位的触控板滚动。
     /// </summary>
@@ -223,6 +225,7 @@ public sealed partial class RenderPipeline
     void UpdateScrollMetrics(Element e, LayoutNode node, int axes, ScrollController c)
     {
         float vw, vh, cw, ch;
+        float gutterW = 0, gutterH = 0;
         if (e.Parent is null)
         {
             // 视口：根元素的边框盒（含外边距）与其可滚动溢出
@@ -240,6 +243,12 @@ public sealed partial class RenderPipeline
             var pb = node.PaddingBox;
             vw = pb.Width;
             vh = pb.Height;
+            if (e.Render is { } box)
+            {
+                var view = box.GetView(this);
+                gutterW = view.GutterLeft + view.GutterRight;
+                gutterH = view.GutterBottom;
+            }
             var ss = node.ScrollSize;
             cw = Math.Max(vw, ss.Width);
             ch = Math.Max(vh, ss.Height);
@@ -257,6 +266,8 @@ public sealed partial class RenderPipeline
         bool metricsChanged = !c._hasMetrics || vw != c._viewportW || vh != c._viewportH || cw != c._contentW || ch != c._contentH;
         c._viewportW = vw;
         c._viewportH = vh;
+        c._gutterW = gutterW;
+        c._gutterH = gutterH;
         c._contentW = cw;
         c._contentH = ch;
         c._hasMetrics = true;

@@ -51,7 +51,10 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
         IReadOnlyList<string>? stateBindTargets = null,
         IReadOnlyList<string>? reactiveMembers = null,
         bool alwaysRebuild = false,
-        bool isSealed = false)
+        bool isSealed = false,
+        IReadOnlyList<string>? componentRefTargets = null,
+        bool omitAccessibility = false,
+        bool omitBaseType = false)
     {
         Props = props ?? throw new ArgumentNullException(nameof(props));
         BaseHasGlue = baseHasGlue;
@@ -62,6 +65,9 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
         ReactiveMembers = reactiveMembers ?? Array.Empty<string>();
         AlwaysRebuild = alwaysRebuild;
         IsSealed = isSealed;
+        ComponentRefTargets = componentRefTargets ?? Array.Empty<string>();
+        OmitAccessibility = omitAccessibility;
+        OmitBaseType = omitBaseType;
     }
 
     /// <summary>
@@ -95,24 +101,39 @@ public sealed class ComponentClassInfo : IEquatable<ComponentClassInfo>
     /// </summary>
     public IReadOnlyList<string> StateBindTargets { get; }
 
+    /// <summary>
+    /// 在自带可写 <c>Ref</c> 属性的组件（如 <c>Control.Ref : Ref&lt;Element&gt;</c>）上仍应绑定组件实例（走 <c>Component.SetRef</c>）的
+    /// <c>@ref</c> 站点（编码为 <c>CatalogKey + "\0" + 去掉首尾空白的表达式</c>）。没有自带 <c>Ref</c> 属性的组件默认即走 <c>Component.SetRef</c>。
+    /// </summary>
+    public IReadOnlyList<string> ComponentRefTargets { get; }
+
+    /// <summary>组件已有代码后置 partial 声明：生成的类头省略 <c>public</c>（仅写 <c>partial class</c>），以沿用代码后置声明的访问级别（如 <c>internal sealed partial class</c>）。</summary>
+    public bool OmitAccessibility { get; }
+
+    /// <summary>代码后置 partial 声明已指定派生自 <c>Component</c> 的基类且 <c>.awaui</c> 未写 <c>@inherits</c>：省略默认基类 <c>: global::AwAUI.UI.Component</c> 以避免 CS0263。</summary>
+    public bool OmitBaseType { get; }
+
     public bool Equals(ComponentClassInfo? other)
     {
         if (other is null) return false;
         if (BaseHasGlue != other.BaseHasGlue || DeclaresPropsEqual != other.DeclaresPropsEqual
             || DeclaresAdoptProps != other.DeclaresAdoptProps || DeclaresCanAdoptProps != other.DeclaresCanAdoptProps
-            || AlwaysRebuild != other.AlwaysRebuild || IsSealed != other.IsSealed) return false;
+            || AlwaysRebuild != other.AlwaysRebuild || IsSealed != other.IsSealed
+            || OmitAccessibility != other.OmitAccessibility || OmitBaseType != other.OmitBaseType) return false;
         if (Props.Count != other.Props.Count || StateBindTargets.Count != other.StateBindTargets.Count
-            || ReactiveMembers.Count != other.ReactiveMembers.Count) return false;
+            || ReactiveMembers.Count != other.ReactiveMembers.Count || ComponentRefTargets.Count != other.ComponentRefTargets.Count) return false;
         for (int i = 0; i < Props.Count; i++)
             if (!Props[i].Equals(other.Props[i])) return false;
         for (int i = 0; i < StateBindTargets.Count; i++)
             if (StateBindTargets[i] != other.StateBindTargets[i]) return false;
         for (int i = 0; i < ReactiveMembers.Count; i++)
             if (ReactiveMembers[i] != other.ReactiveMembers[i]) return false;
+        for (int i = 0; i < ComponentRefTargets.Count; i++)
+            if (ComponentRefTargets[i] != other.ComponentRefTargets[i]) return false;
         return true;
     }
 
     public override bool Equals(object? obj) => Equals(obj as ComponentClassInfo);
 
-    public override int GetHashCode() => (((Props.Count * 31 + StateBindTargets.Count) * 31 + ReactiveMembers.Count) * 31 + (AlwaysRebuild ? 1 : 0)) * 31 + (IsSealed ? 1 : 0);
+    public override int GetHashCode() => (((((Props.Count * 31 + StateBindTargets.Count) * 31 + ReactiveMembers.Count) * 31 + ComponentRefTargets.Count) * 31 + (AlwaysRebuild ? 1 : 0)) * 31 + (IsSealed ? 1 : 0)) * 31 + (OmitAccessibility ? 2 : 0) + (OmitBaseType ? 1 : 0);
 }

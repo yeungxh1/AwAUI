@@ -61,6 +61,7 @@ internal static class Win32WindowChromeLogic
     public const uint WmNcLButtonDblClk = 0x00A3;
     public const uint WmNcMouseHover = 0x02A0;
     public const uint WmNcMouseLeave = 0x02A2;
+    public const uint ScSize = 0xF000;
     public const uint ScKeyMenu = 0xF100;
 
     /// <summary>
@@ -98,6 +99,85 @@ internal static class Win32WindowChromeLogic
     /// <summary>将跨平台录屏排除开关映射为 Win32 <c>SetWindowDisplayAffinity</c> 亲和性常量。</summary>
     public static uint ResolveDisplayAffinity(bool excludeFromCapture) =>
         excludeFromCapture ? WdaExcludeFromCapture : WdaNone;
+
+    /// <summary>
+    /// 判定 Win32 <c>SetWindowDisplayAffinity</c> 生效后，修复 DWM 客户区原点错位（#315）的客户区尺寸轻推时机。
+    /// 窗口可见、非最小化且不处于绘制/尺寸/拖拽重入时立即同步轻推；处于 <c>WM_PAINT</c> / <c>WM_SIZE</c> 重入时投递到当前消息之后；
+    /// 处于隐藏、最小化、空客户区或交互式移动/缩放模态循环中时挂起，待重新可见/还原/结束拖拽后再触发。
+    /// </summary>
+    public static Win32DisplayAffinityNudgeAction ResolveDisplayAffinityNudgeAction(
+        bool isClosed,
+        bool hasHandle,
+        bool isVisible,
+        bool isWindowVisible,
+        bool isMinimized,
+        bool hasNonEmptyClientArea,
+        bool isInPaint,
+        bool isInSizeMessage,
+        bool isInInteractiveResize)
+    {
+        if (isClosed || !hasHandle)
+            return Win32DisplayAffinityNudgeAction.None;
+        if (!isVisible || !isWindowVisible || isMinimized || !hasNonEmptyClientArea || isInInteractiveResize)
+            return Win32DisplayAffinityNudgeAction.DeferUntilVisible;
+        if (isInPaint || isInSizeMessage)
+            return Win32DisplayAffinityNudgeAction.PostNow;
+        return Win32DisplayAffinityNudgeAction.NudgeNow;
+    }
+
+    /// <summary>
+    /// 计算 Win32 <c>SetWindowDisplayAffinity</c> 后用于触发 DWM 重算客户区原点的临时窗口尺寸候选（#315）：
+    /// 常规窗口缩短 1 物理像素高度即可改变客户区尺寸（若客户区仅 1px 高则增高 1px）；
+    /// 最大化窗口的外框位于工作区之外，单缩短 1px 仍可能被裁剪回原工作区而无法改变客户区尺寸，
+    /// 因此主候选须越过底部外框厚度（<paramref name="bottomFrameInset"/> + 1），备用候选改推宽度或反方向。
+    /// 返回 <c>HasPrimary == false</c> 表示当前窗口/客户区尺寸无效。
+    /// </summary>
+    public static (bool HasPrimary, int PrimaryWidth, int PrimaryHeight, bool HasFallback, int FallbackWidth, int FallbackHeight)
+        ComputeDisplayAffinityNudgeCandidates(
+            int windowWidth,
+            int windowHeight,
+            int clientWidth,
+            int clientHeight,
+            int rightFrameInset,
+            int bottomFrameInset,
+            bool isMaximized)
+    {
+        if (windowWidth <= 0 || windowHeight <= 0 || clientWidth <= 0 || clientHeight <= 0)
+            return (false, windowWidth, windowHeight, false, windowWidth, windowHeight);
+
+        int safeRightInset = Math.Max(0, rightFrameInset);
+        int safeBottomInset = Math.Max(0, bottomFrameInset);
+
+        if (isMaximized)
+        {
+            int shrinkY = safeBottomInset + 1;
+            int shrinkX = safeRightInset + 1;
+
+            bool canShrinkY = shrinkY < clientHeight && windowHeight > shrinkY;
+            bool canShrinkX = shrinkX < clientWidth && windowWidth > shrinkX;
+
+            if (canShrinkY)
+            {
+                int primaryH = windowHeight - shrinkY;
+                if (canShrinkX)
+                    return (true, windowWidth, primaryH, true, windowWidth - shrinkX, windowHeight);
+                return (true, windowWidth, primaryH, true, windowWidth, windowHeight + 1);
+            }
+
+            if (canShrinkX)
+                return (true, windowWidth - shrinkX, windowHeight, true, windowWidth, windowHeight + 1);
+
+            if (clientHeight > 1 && windowHeight > 1)
+                return (true, windowWidth, windowHeight - 1, true, windowWidth, windowHeight + 1);
+
+            return (true, windowWidth, windowHeight + 1, true, windowWidth + 1, windowHeight);
+        }
+
+        if (clientHeight > 1 && windowHeight > 1)
+            return (true, windowWidth, windowHeight - 1, true, windowWidth, windowHeight + 1);
+
+        return (true, windowWidth, windowHeight + 1, true, windowWidth + 1, windowHeight);
+    }
 
     /// <summary>将跨平台 <see cref="WindowBackdrop"/> 映射到 Windows 11 <c>DWMWA_SYSTEMBACKDROP_TYPE</c> 值。</summary>
     public static int ResolveSystemBackdropType(WindowBackdrop backdrop) => backdrop switch
@@ -261,6 +341,101 @@ internal static class Win32WindowChromeLogic
     public static bool IsCaptionButtonHit(int hitTest) =>
         hitTest is HtMinButton or HtMaxButton or HtClose;
 
+    /// <summary>是否为表示窗口四边或四角缩放的非客户区命中码（<c>HTLEFT..HTBOTTOMRIGHT</c>）。</summary>
+    public static bool IsResizeBorderHit(int hitTest) =>
+        hitTest is >= HtLeft and <= HtBottomRight;
+
+    /// <summary>将非客户区缩放命中码映射为对应的系统缩放光标形状。</summary>
+    public static bool TryResolveResizeCursor(int hitTest, out CursorShape cursor)
+    {
+        switch (hitTest)
+        {
+            case HtLeft:
+            case HtRight:
+                cursor = CursorShape.ResizeHorizontal;
+                return true;
+            case HtTop:
+            case HtBottom:
+                cursor = CursorShape.ResizeVertical;
+                return true;
+            case HtTopLeft:
+            case HtBottomRight:
+                cursor = CursorShape.ResizeNwse;
+                return true;
+            case HtTopRight:
+            case HtBottomLeft:
+                cursor = CursorShape.ResizeNesw;
+                return true;
+            default:
+                cursor = CursorShape.Arrow;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// 判定无边框（<c>WS_POPUP</c>）窗口在收到 <c>WM_NCLBUTTONDOWN</c> 时是否需要临时置位 <c>WS_THICKFRAME</c>
+    /// 再交由 <c>DefWindowProcW</c> 启动原生缩放循环（#341）：
+    /// <c>WS_POPUP</c> 默认不含 <c>WS_THICKFRAME</c>，即便 <c>WM_NCHITTEST</c> 返回了 <c>HTLEFT..HTBOTTOMRIGHT</c>，
+    /// <c>DefWindowProcW</c> 也不会进入缩放循环；非无边框、不可缩放、全屏、最大化或已在无边框缩放循环内时无需介入。
+    /// </summary>
+    public static bool ShouldUseBorderlessResizeWorkaround(
+        uint message,
+        int hitTest,
+        bool borderless,
+        bool resizable,
+        bool fullScreen,
+        bool isMaximized,
+        bool inBorderlessResize) =>
+        message == WmNcLButtonDown
+        && borderless
+        && resizable
+        && !fullScreen
+        && !isMaximized
+        && !inBorderlessResize
+        && IsResizeBorderHit(hitTest);
+
+    /// <summary>
+    /// 判定无边框（<c>WS_POPUP</c>）窗口在收到 <c>WM_SYSCOMMAND(SC_SIZE)</c> 时是否需要临时置位 <c>WS_THICKFRAME</c>
+    /// 以启动系统缩放循环（#341，例如经由系统菜单「大小」发起）。
+    /// </summary>
+    public static bool ShouldUseBorderlessSysCommandSizeWorkaround(
+        uint wParam,
+        bool borderless,
+        bool resizable,
+        bool fullScreen,
+        bool isMaximized,
+        bool inBorderlessResize) =>
+        (wParam & 0xFFF0u) == ScSize
+        && borderless
+        && resizable
+        && !fullScreen
+        && !isMaximized
+        && !inBorderlessResize;
+
+    /// <summary>
+    /// 判定无边框（<c>WS_POPUP</c>）窗口在 <c>WM_SETCURSOR</c> 命中缩放边缘时是否显式设置对应缩放光标（#341）。
+    /// </summary>
+    public static bool ShouldResolveBorderlessResizeCursor(
+        int hitTest,
+        bool borderless,
+        bool resizable,
+        bool fullScreen,
+        bool isMaximized,
+        out CursorShape cursor)
+    {
+        if (borderless && resizable && !fullScreen && !isMaximized && TryResolveResizeCursor(hitTest, out cursor))
+            return true;
+        cursor = CursorShape.Arrow;
+        return false;
+    }
+
+    /// <summary>
+    /// 无边框临时缩放结束后计算应恢复的窗口样式：若进入前本不含 <c>WS_THICKFRAME</c>，则仅清除临时置位的
+    /// <c>WS_THICKFRAME</c>，保留缩放循环期间可能发生变化的其他样式位（如最大化或可见态）。
+    /// </summary>
+    public static uint RestoreStyleAfterBorderlessResize(uint currentStyle, uint previousStyle) =>
+        (previousStyle & WsThickFrame) == 0 ? currentStyle & ~WsThickFrame : currentStyle;
+
     /// <summary>
     /// 扩展客户区模式下，应先交由 <c>DwmDefWindowProc</c> 处理的非客户区悬停/离开消息：
     /// 放行 <c>WM_NCMOUSEMOVE</c> / <c>WM_NCMOUSEHOVER</c> / <c>WM_NCMOUSELEAVE</c> 以协作驱动 DWM 帧交互与 Win11 Snap Layouts；
@@ -285,10 +460,22 @@ internal static class Win32WindowChromeLogic
     }
 
     /// <summary>
-    /// 计算扩展客户区在 <c>WM_NCCALCSIZE</c>（<c>wParam != 0</c>）中的客户区矩形：
+    /// 计算扩展客户区在非最大化/非全屏态下的顶部非客户区留白（物理像素）：
+    /// <list type="bullet">
+    /// <item>Windows 11（Build 22000+）：保留 1 物理像素位于系统原生 1px 外框边线之下；若顶部留白为 0（客户区顶边与窗口外框顶边重合），
+    /// Windows 11 虽会收到 <c>WM_NCHITTEST -> HTMAXBUTTON</c> 与 <c>WM_NCMOUSEMOVE</c>，但在普通（未最大化）窗口上不会弹出 Snap Layouts 浮层（#289）。</item>
+    /// <item>Windows 10 及更早系统：必须保持 0，否则 DWM 会在窗口矩形上方绘制一整条点不到的原生标题栏（#206）。</item>
+    /// </list>
+    /// </summary>
+    public static int ComputeNormalTopBorderInset(bool isWindows11) => isWindows11 ? 1 : 0;
+
+    /// <summary>
+    /// 计算扩展客户区在 <c>WM_NCCALCSIZE</c> 中的客户区矩形：
     /// 先由 <c>DefWindowProcW</c> 扣除左右与底部的原生缩放框架厚度（保证贴靠与外缘缩放与原生窗口一致），
-    /// 再将顶部恢复为 <paramref name="originalTop"/>（去除系统标题栏），最大化时加上外扩的帧厚度。
-    /// 普通态的顶部留白必须为 0：Windows 10 上只要留出 1px，DWM 就会在窗口矩形上方绘制一整条点不到的原生标题栏（#206）。
+    /// 再将顶部恢复为 <paramref name="originalTop"/> 加上对应状态的顶部留白（去除系统标题栏）：
+    /// 最大化态加上外扩的帧厚度 <paramref name="maximizedTopInset"/>；
+    /// 普通态加上 <paramref name="normalTopInset"/>（Windows 11 为 1px 以启用未最大化窗口的 Snap Layouts，见 #289；
+    /// Windows 10 必须为 0，否则 DWM 会在窗口矩形上方绘制一整条点不到的原生标题栏，见 #206）。
     /// </summary>
     public static (int Left, int Top, int Right, int Bottom) ComputeExtendedClientRect(
         int originalTop,
@@ -297,9 +484,10 @@ internal static class Win32WindowChromeLogic
         int defaultRight,
         int defaultBottom,
         bool isMaximized,
-        int maximizedTopInset)
+        int maximizedTopInset,
+        int normalTopInset = 0)
     {
-        int topInset = isMaximized ? Math.Max(0, maximizedTopInset) : 0;
+        int topInset = isMaximized ? Math.Max(0, maximizedTopInset) : Math.Max(0, normalTopInset);
         int top = originalTop + topInset;
         int left = defaultLeft;
         int right = defaultRight;
@@ -311,14 +499,15 @@ internal static class Win32WindowChromeLogic
 
     /// <summary>
     /// 把 <c>AdjustWindowRectExForDpi</c> 计算出的外框矩形修正为扩展客户区所需尺寸：
-    /// 保留左右与底部的原生缩放框架厚度，移除顶部系统标题栏高度。
+    /// 保留左右与底部的原生缩放框架厚度，移除顶部系统标题栏高度（仅保留 <paramref name="normalTopInset"/>）。
     /// </summary>
     public static (int Left, int Top, int Right, int Bottom) AdjustExtendedWindowRect(
         int originalTop,
         int adjustedLeft,
         int adjustedRight,
-        int adjustedBottom) =>
-        (adjustedLeft, originalTop, adjustedRight, adjustedBottom);
+        int adjustedBottom,
+        int normalTopInset = 0) =>
+        (adjustedLeft, originalTop - Math.Max(0, normalTopInset), adjustedRight, adjustedBottom);
 
     /// <summary>
     /// 扩展客户区窗口最大化时修正 <c>WM_NCCALCSIZE</c> 矩形（#229）：
@@ -472,4 +661,16 @@ internal enum Win32BackdropMechanism
     SystemBackdropType = 1,
     /// <summary>Windows 11 21H2（Build 22000–22620）兼容 <c>DWMWA_MICA_EFFECT (1029)</c>。</summary>
     LegacyMicaEffect = 2,
+}
+
+/// <summary>Win32 <c>SetWindowDisplayAffinity</c> 切换后修复 DWM 客户区原点错位（#315）的轻推时机。</summary>
+internal enum Win32DisplayAffinityNudgeAction
+{
+    None = 0,
+    /// <summary>立即同步轻推客户区尺寸并还原。</summary>
+    NudgeNow = 1,
+    /// <summary>当前位于 WM_PAINT / WM_SIZE 重入中，投递到当前消息之后执行。</summary>
+    PostNow = 2,
+    /// <summary>当前隐藏、最小化、空客户区或交互式移动/缩放中，挂起至重新可见/还原/结束拖拽后执行。</summary>
+    DeferUntilVisible = 3,
 }

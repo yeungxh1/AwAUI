@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using AwAUI.Markup.Compiler;
+using AwAUI.Markup.Generator;
 using AwAUI.Markup.Compiler.Analysis;
 using AwAUI.Markup.Compiler.CodeGen;
 using AwAUI.Markup.Compiler.Syntax;
@@ -40,7 +41,8 @@ public sealed record ComponentPropSummary(
     string? DeclaringFilePath,
     int DeclaringLine,
     int DeclaringColumn,
-    IReadOnlyList<string>? EnumValues = null);
+    IReadOnlyList<string>? EnumValues = null,
+    string? EnumTypeName = null);
 
 /// <summary>Compiled projection snapshot for a single <c>.awaui</c> document.</summary>
 public sealed class ProjectedDocument
@@ -97,6 +99,7 @@ public sealed class ProjectContext
     readonly Dictionary<string, string> _importsByDir = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, string> _cssBuffers = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, SyntaxTree> _csTrees = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, (SyntaxTree Tree, string SourceText)> _reactiveTrees = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, (SyntaxTree Tree, string FullTypeKey, string SkeletonText)> _awauiSkeletons = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, string> _componentSourceFiles = new(StringComparer.Ordinal);
     static readonly CSharpParseOptions ParseOptions = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
@@ -257,6 +260,7 @@ public sealed class ProjectContext
                         return false;
                     _importsByDir[dir] = text;
                     _awauiSkeletons.Clear();
+                    _reactiveTrees.Clear();
                     _baseCompilation = null;
                     _discoverableComponents = null;
                     return true;
@@ -283,6 +287,8 @@ public sealed class ProjectContext
                         : _baseCompilation.AddSyntaxTrees(newTree);
                 }
                 _csTrees[full] = newTree;
+                if (_baseCompilation is not null)
+                    SyncReactiveTreesLocked();
                 _discoverableComponents = null;
                 return true;
             }
@@ -316,6 +322,7 @@ public sealed class ProjectContext
                     if (_importsByDir.Remove(dir))
                     {
                         _awauiSkeletons.Clear();
+                        _reactiveTrees.Clear();
                         _baseCompilation = null;
                         _discoverableComponents = null;
                         return true;
@@ -329,7 +336,10 @@ public sealed class ProjectContext
                     {
                         _componentSourceFiles.Remove(oldSkel.FullTypeKey);
                         if (_baseCompilation is not null)
+                        {
                             _baseCompilation = _baseCompilation.RemoveSyntaxTrees(oldSkel.Tree);
+                            SyncReactiveTreesLocked();
+                        }
                         _discoverableComponents = null;
                         removed = true;
                     }
@@ -342,7 +352,10 @@ public sealed class ProjectContext
                 if (_csTrees.Remove(full, out SyntaxTree? oldTree))
                 {
                     if (_baseCompilation is not null)
+                    {
                         _baseCompilation = _baseCompilation.RemoveSyntaxTrees(oldTree);
+                        SyncReactiveTreesLocked();
+                    }
                     _discoverableComponents = null;
                     removed = true;
                 }
@@ -399,6 +412,7 @@ public sealed class ProjectContext
 
         _awauiSkeletons[fullPath] = (newTree, fullTypeKey, skeleton);
         _componentSourceFiles[fullTypeKey] = fullPath;
+        SyncReactiveTreesLocked();
         _discoverableComponents = null;
     }
 
@@ -485,6 +499,15 @@ public sealed class ProjectContext
         }
     }
 
+    // MSBuild supplies per-file roots for markup included by AwAUIMarkupSourceDir.
+    internal Dictionary<string, (string Directory, string Root)> MarkupRoots { get; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal bool ContainsSource(string path)
+    {
+        lock (_sync) return _awauiTexts.ContainsKey(path) || _csTexts.ContainsKey(path);
+    }
+
     public string InferNamespace(string? filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(ProjectDir))
@@ -492,12 +515,15 @@ public sealed class ProjectContext
 
         try
         {
-            string relDir = Path.GetRelativePath(ProjectDir, Path.GetDirectoryName(Path.GetFullPath(filePath)) ?? ProjectDir);
+            string full = Path.GetFullPath(filePath);
+            var (sourceDir, root) = MarkupRoots.TryGetValue(full, out var linked)
+                ? linked : (ProjectDir, RootNamespace);
+            string relDir = Path.GetRelativePath(sourceDir, Path.GetDirectoryName(full) ?? sourceDir);
             if (string.IsNullOrEmpty(relDir) || relDir == "." || relDir.StartsWith("..", StringComparison.Ordinal))
-                return RootNamespace;
+                return root;
 
             var parts = relDir.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
-            var sb = new StringBuilder(RootNamespace);
+            var sb = new StringBuilder(root);
             foreach (string part in parts)
             {
                 string sanitized = SanitizeIdentifier(part);
@@ -542,7 +568,7 @@ public sealed class ProjectContext
             IReadOnlyList<string> imports = GetImportsForFile(fullPath);
             string ns = InferNamespace(fullPath);
 
-            var catalog = new RoslynComponentCatalog(baseComp, ExtraMarkupNamespaces, BuiltInMarkupNamespaces);
+            ComponentCatalog catalog = new RoslynComponentCatalog(baseComp, ExtraMarkupNamespaces, BuiltInMarkupNamespaces);
             string? relPath = fullPath is not null && !string.IsNullOrEmpty(ProjectDir)
                 ? Path.GetRelativePath(ProjectDir, fullPath).Replace('\\', '/')
                 : fullPath;
@@ -554,8 +580,20 @@ public sealed class ProjectContext
                 ? ReadCssBufferOrFileLocked(fullPath + ".global.css")
                 : null;
 
-            MarkupAnalysis preAnalysis = MarkupCompiler.Analyze(text, fullPath);
-            ComponentClassInfo? classInfo = BuildClassInfoLocked(baseComp, preAnalysis, ns, fullPath);
+            ComponentClassInfo? classInfo = null;
+            // Resolve against the same source as the build, excluding this document's
+            // provisional skeleton but keeping sibling components and reactive members.
+            if (fullPath is not null && _awauiSkeletons.TryGetValue(fullPath, out var own))
+            {
+                var input = new FileInput(fullPath, text, relPath!, ns,
+                    new EquatableArray<string>(imports), new EquatableArray<string>(ExtraMarkupNamespaces),
+                    new EquatableArray<string>(BuiltInMarkupNamespaces));
+                var declaration = MarkupDeclarations.Declare(input, default);
+                var resolved = ComponentResolver.Resolve([declaration],
+                    baseComp.RemoveSyntaxTrees(own.Tree), ParseOptions, default)[0];
+                classInfo = resolved.ClassInfo;
+                catalog = new ResolvedCatalog(resolved.Tags);
+            }
 
             var options = new CSharpEmitOptions
             {
@@ -735,7 +773,57 @@ public sealed class ProjectContext
             allowUnsafe: true);
 
         _baseCompilation = CSharpCompilation.Create(AssemblyName, trees, refs, compOptions);
+        _reactiveTrees.Clear();
+        SyncReactiveTreesLocked();
         return _baseCompilation;
+    }
+
+    void SyncReactiveTreesLocked()
+    {
+        if (_baseCompilation is null)
+            return;
+
+        CSharpCompilation analysisComp = _baseCompilation;
+        if (_reactiveTrees.Count > 0)
+        {
+            analysisComp = analysisComp.RemoveSyntaxTrees(_reactiveTrees.Values.Select(v => v.Tree));
+        }
+
+        Dictionary<string, string> desired = ReactiveMemberProjection.BuildReactiveSources(analysisComp, _csTrees.Values);
+
+        List<string>? toRemove = null;
+        foreach (string key in _reactiveTrees.Keys)
+        {
+            if (!desired.ContainsKey(key))
+                (toRemove ??= new List<string>()).Add(key);
+        }
+
+        if (toRemove is not null)
+        {
+            var removedTrees = new List<SyntaxTree>(toRemove.Count);
+            foreach (string key in toRemove)
+            {
+                removedTrees.Add(_reactiveTrees[key].Tree);
+                _reactiveTrees.Remove(key);
+            }
+            _baseCompilation = _baseCompilation.RemoveSyntaxTrees(removedTrees);
+        }
+
+        foreach (var kv in desired)
+        {
+            bool hasExisting = _reactiveTrees.TryGetValue(kv.Key, out var existing);
+            if (hasExisting && string.Equals(existing.SourceText, kv.Value, StringComparison.Ordinal))
+                continue;
+
+            string syntheticPath = string.IsNullOrEmpty(ProjectDir)
+                ? kv.Key
+                : Path.Combine(ProjectDir, "__AwAUI.Reactive", kv.Key);
+            SyntaxTree newTree = CSharpSyntaxTree.ParseText(kv.Value, ParseOptions, syntheticPath);
+            _baseCompilation = hasExisting
+                ? _baseCompilation.ReplaceSyntaxTree(existing.Tree, newTree)
+                : _baseCompilation.AddSyntaxTrees(newTree);
+            _reactiveTrees[kv.Key] = (newTree, kv.Value);
+        }
     }
 
     string BuildSkeleton(
@@ -825,7 +913,7 @@ public sealed class ProjectContext
             ? Path.GetRelativePath(ProjectDir, filePath).Replace('\\', '/')
             : filePath.Replace('\\', '/');
         sb.Append("[global::AwAUI.UI.ComponentSource(\"").Append(rel.Replace("\"", "\\\"")).AppendLine("\")]");
-        sb.Append("public partial class ").Append(className);
+        sb.Append("partial class ").Append(className);
         if (typeParams.Count > 0)
             sb.Append('<').Append(string.Join(", ", typeParams.Select(t => t.Name))).Append('>');
         sb.Append(" : ").Append(baseType);
@@ -845,115 +933,6 @@ public sealed class ProjectContext
             sb.AppendLine(code);
         sb.AppendLine("}");
         return sb.ToString();
-    }
-
-    ComponentClassInfo? BuildClassInfoLocked(
-        CSharpCompilation baseComp,
-        MarkupAnalysis analysis,
-        string defaultNamespace,
-        string? filePath)
-    {
-        if (string.IsNullOrWhiteSpace(filePath))
-            return null;
-
-        string ns = defaultNamespace;
-        int typeParamCount = 0;
-        foreach (MarkupSyntaxNode node in analysis.Tree.Root.Items)
-        {
-            if (node is DirectiveSyntax d)
-            {
-                string arg = d.Value.Trim();
-                if (d.Name == "namespace" && arg.Length > 0) ns = arg;
-                else if (d.Name == "typeparam" && arg.Length > 0) typeParamCount++;
-            }
-        }
-
-        string className = SanitizeIdentifier(Path.GetFileNameWithoutExtension(filePath));
-        if (string.IsNullOrEmpty(className)) className = "Component";
-        string metadataName = typeParamCount > 0
-            ? $"{ns}.{className}`{typeParamCount}"
-            : $"{ns}.{className}";
-
-        INamedTypeSymbol? symbol = baseComp.GetTypeByMetadataName(metadataName);
-        INamedTypeSymbol? componentType = baseComp.GetTypeByMetadataName("AwAUI.UI.Component");
-        if (symbol is null || componentType is null)
-            return null;
-
-        INamedTypeSymbol? stateType = baseComp.GetTypeByMetadataName("AwAUI.UI.State`1");
-        INamedTypeSymbol? computedType = baseComp.GetTypeByMetadataName("AwAUI.UI.Computed`1");
-
-        // Probe @bind targets inside the skeleton's probe method to detect State<T> targets (exact parity with ComponentResolver).
-        var stateTargets = new List<string>();
-        IReadOnlyList<string> bindTargets = CSharpEmitter.CollectBindTargets(analysis.NormalizedRoot);
-        if (bindTargets.Count > 0 && stateType is not null)
-        {
-            string skeletonPath = filePath + ".skeleton.g.cs";
-            SyntaxTree? skeletonTree = baseComp.SyntaxTrees.FirstOrDefault(t =>
-                string.Equals(t.FilePath, skeletonPath, StringComparison.OrdinalIgnoreCase));
-            if (skeletonTree is not null)
-            {
-                SemanticModel model = baseComp.GetSemanticModel(skeletonTree);
-                var probe = skeletonTree.GetRoot()
-                    .DescendantNodes()
-                    .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>()
-                    .FirstOrDefault(m => m.Identifier.ValueText == "__AwAUIMarkupBindProbe");
-                if (probe?.Body is { } body)
-                {
-                    int position = body.OpenBraceToken.Span.End;
-                    foreach (string target in bindTargets)
-                    {
-                        var expr = SyntaxFactory.ParseExpression(target);
-                        ITypeSymbol? targetType = model.GetSpeculativeTypeInfo(
-                            position, expr, SpeculativeBindingOption.BindAsExpression).Type;
-                        if (targetType is INamedTypeSymbol named
-                            && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, stateType))
-                        {
-                            stateTargets.Add(target);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Collect reactive State<T> / Computed<T> members on the component and base chain.
-        var reactiveMembers = new List<string>();
-        if (stateType is not null || computedType is not null)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (INamedTypeSymbol? t = symbol; t is not null && !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, componentType); t = t.BaseType)
-            {
-                foreach (ISymbol m in t.GetMembers())
-                {
-                    if (m.IsStatic || m.IsImplicitlyDeclared) continue;
-                    ITypeSymbol? memberType = m switch
-                    {
-                        IFieldSymbol f => f.Type,
-                        IPropertySymbol p when !p.IsIndexer => p.Type,
-                        _ => null,
-                    };
-                    if (memberType is not INamedTypeSymbol named) continue;
-                    INamedTypeSymbol def = named.OriginalDefinition;
-                    if (!SymbolEqualityComparer.Default.Equals(def, stateType)
-                        && !SymbolEqualityComparer.Default.Equals(def, computedType))
-                    {
-                        continue;
-                    }
-                    if (seen.Add(m.Name)) reactiveMembers.Add(m.Name);
-                }
-            }
-            reactiveMembers.Sort(StringComparer.Ordinal);
-        }
-
-        return new ComponentClassInfo(
-            Array.Empty<ComponentPropDeclaration>(),
-            false,
-            false,
-            false,
-            false,
-            stateTargets,
-            reactiveMembers,
-            alwaysRebuild: false,
-            isSealed: symbol.IsSealed);
     }
 
     IReadOnlyList<ComponentSymbolSummary> DiscoverComponentsLocked(CSharpCompilation comp)
@@ -1285,7 +1264,7 @@ internal sealed class RoslynComponentCatalog : ComponentCatalog
                 if (!seen.Add(p.Name)) continue;
 
                 PropKind kind = ClassifyPropByName(p.Type, nodeType);
-                IReadOnlyList<string>? enumValues = ExtractEnumMemberNames(p.Type);
+                IReadOnlyList<string>? enumValues = ExtractEnumMemberNames(p.Type, out string? enumTypeName);
                 string? declPath = null;
                 int declLine = 0;
                 int declCol = 0;
@@ -1307,7 +1286,8 @@ internal sealed class RoslynComponentCatalog : ComponentCatalog
                     DeclaringFilePath: declPath,
                     DeclaringLine: declLine,
                     DeclaringColumn: declCol,
-                    EnumValues: enumValues));
+                    EnumValues: enumValues,
+                    EnumTypeName: enumTypeName));
             }
         }
 
@@ -1369,8 +1349,9 @@ internal sealed class RoslynComponentCatalog : ComponentCatalog
         return PropKind.Other;
     }
 
-    static IReadOnlyList<string>? ExtractEnumMemberNames(ITypeSymbol type)
+    static IReadOnlyList<string>? ExtractEnumMemberNames(ITypeSymbol type, out string? enumTypeName)
     {
+        enumTypeName = null;
         ITypeSymbol unwrapped = type;
         if (type is INamedTypeSymbol nt
             && nt.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
@@ -1382,6 +1363,7 @@ internal sealed class RoslynComponentCatalog : ComponentCatalog
         if (unwrapped.TypeKind != TypeKind.Enum)
             return null;
 
+        enumTypeName = unwrapped.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
         var names = new List<string>();
         foreach (IFieldSymbol field in unwrapped.GetMembers().OfType<IFieldSymbol>())
         {
@@ -1506,7 +1488,7 @@ public sealed class WorkspaceManager
             if (projectPath is not null)
                 _dirToProject[dir] = projectPath;
             else
-                return null;
+                return FindLinkedProject(fullPath);
         }
 
         ProjectContext ctx = _projects.GetOrAdd(projectPath, LoadProject);
@@ -1575,7 +1557,7 @@ public sealed class WorkspaceManager
             if (projectPath is not null)
                 _dirToProject[dir] = projectPath;
             else
-                return null;
+                return FindLinkedProject(fullPath);
         }
 
         return _projects.TryGetValue(projectPath, out ProjectContext? ctx) ? ctx : null;
@@ -1594,6 +1576,18 @@ public sealed class WorkspaceManager
     }
 
     public IReadOnlyCollection<ProjectContext> LoadedProjects => (IReadOnlyCollection<ProjectContext>)_projects.Values;
+
+    ProjectContext? FindLinkedProject(string path)
+    {
+        ProjectContext? match = null;
+        foreach (var project in _projects.Values)
+        {
+            if (!project.ContainsSource(path)) continue;
+            if (match is not null) return null; // ambiguous between multiple hosts
+            match = project;
+        }
+        return match;
+    }
 
     string? FindEnclosingProject(string startDir)
     {
@@ -1909,6 +1903,20 @@ public sealed class WorkspaceManager
                 projectPath, rootNs, asmName, tfm, targetPath,
                 extraNs, builtInNs, refs, compileFiles, awauiFiles, importsFiles, twSheets, globalSheets,
                 isFallback: false, runtimeReferencePaths: runtimeRefs, implicitUsingsEnabled: implicitUsingsEnabled);
+            if (root.TryGetProperty("Items", out var items) && items.TryGetProperty("AdditionalFiles", out var files))
+            {
+                foreach (var file in files.EnumerateArray())
+                {
+                    if (!file.TryGetProperty("AwAUIMarkupSourceDir", out var dir)
+                        || string.IsNullOrWhiteSpace(dir.GetString())
+                        || !file.TryGetProperty("FullPath", out var path) || path.GetString() is not string full)
+                        continue;
+                    var ns = file.TryGetProperty("AwAUIMarkupRootNamespace", out var custom)
+                        ? custom.GetString() : null;
+                    context.MarkupRoots[full] = (Path.GetFullPath(dir.GetString()!, projectDir),
+                        string.IsNullOrWhiteSpace(ns) ? context.RootNamespace : MarkupDeclarations.SanitizeNamespace(ns));
+                }
+            }
             return true;
         }
         catch

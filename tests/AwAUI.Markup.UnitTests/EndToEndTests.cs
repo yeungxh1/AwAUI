@@ -788,6 +788,30 @@ public class EndToEndTests
     }
 
     [Fact]
+    public void Attribute_directive_AlwaysRebuild_rebuilds_child_with_unchanged_props()
+    {
+        var result = new GeneratorHarness()
+            .Awaui("Leaf.awaui", """
+                @attribute [AlwaysRebuild]
+                <text class="leaf">@(++builds)</text>
+                @code { int builds; }
+                """)
+            .Awaui("Host.awaui", """
+                <Leaf />
+                <Button class="tick" @onclick="() => tick.Value++">@tick.Value</Button>
+                @code { readonly State<int> tick = new(0); }
+                """)
+            .Run();
+        using var loaded = result.Load();
+        var root = new UIRoot();
+        root.Mount(loaded.Create("TestApp.Host"));
+        Assert.Equal("1", root.RootElement.ByClass("leaf").TextContent);
+        root.Input.Click(root.RootElement.ByClass("tick"));
+        root.RunFrame();
+        Assert.Equal("2", root.RootElement.ByClass("leaf").TextContent);
+    }
+
+    [Fact]
     public void Handwritten_glue_in_code_block_is_not_generated_again()
     {
         var r = new GeneratorHarness()

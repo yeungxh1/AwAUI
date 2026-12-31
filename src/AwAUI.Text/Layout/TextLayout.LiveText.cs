@@ -13,6 +13,8 @@ namespace AwAUI.Text;
 public sealed partial class TextLayout
 {
     LiveAsciiShapeCache? _liveAsciiCache;
+    // 纯合成只更新字符缓冲与槽。重录、命中测试或派生共享布局前，再按最后一帧的文本同步段落。
+    bool _pendingLiveText;
 
     /// <summary>
     /// 尝试把当前已排版的单行、单 run、纯色水平字形串写入 <paramref name="slot"/>，
@@ -67,7 +69,7 @@ public sealed partial class TextLayout
             if (outIdx == 0) return false;
             var synth = _items[0].Synthetic;
             slot.Face = face;
-            slot.Variation = info0.Style.Variation;
+            slot.Variation = _items[0].Variation;
             slot.Size = info0.Size;
             slot.RunFlags = synth;
             slot.Origin = new Point(origin.X + l0.X + f0.X, origin.Y + baseY);
@@ -137,7 +139,8 @@ public sealed partial class TextLayout
         if (slot is null || text.IsEmpty || text.Length > 256) return false;
         if (_isShared || _rich is not null || _styles.Length != 1 || _items.Length != 1 || _lines.Count != 1)
             return false;
-        if (_singleParaLevel != 0) return false;
+        if (_singleParaLevel != 0 || _items[0].Placeholder >= 0 || (_items[0].Level & 1) != 0
+            || _layoutExtras?.PristineUnits is not null) return false;
 
         var info0 = _styles[0];
         if (info0.Style.TextTransform != TextTransform.None
@@ -169,8 +172,9 @@ public sealed partial class TextLayout
         }
 
         var synth = _items[0].Synthetic;
+        var variation = _items[0].Variation;
         var cache = _liveAsciiCache ??= LiveAsciiShapeCache.GetOrCreate(
-            _engine.Shaper, face, info0.Size, info0.Style.Locale, info0.Style.Variation, info0.Features);
+            _engine.Shaper, face, info0.Size, info0.Style.Locale, variation, info0.Features);
 
         slot.EnsureCapacity(n);
         float px = 0f;
@@ -218,9 +222,10 @@ public sealed partial class TextLayout
         _sourceLength = n;
         _text = _fastTextChars;
         _shapeText = _fastTextChars;
+        _pendingLiveText = true;
 
         slot.Face = face;
-        slot.Variation = info0.Style.Variation;
+        slot.Variation = variation;
         slot.Size = info0.Size;
         slot.RunFlags = synth;
         slot.Origin = new Point(origin.X + alignX, origin.Y + baseY);
@@ -265,7 +270,7 @@ public sealed partial class TextLayout
         int segCount = 1;
 
         var cache = _liveAsciiCache ??= LiveAsciiShapeCache.GetOrCreate(
-            _engine.Shaper, face, info0.Size, info0.Style.Locale, info0.Style.Variation, info0.Features);
+            _engine.Shaper, face, info0.Size, info0.Style.Locale, prevItem.Variation, info0.Features);
 
         bool afterSpace = collapsesSpaces;
         char prevKeptChar = '\0';

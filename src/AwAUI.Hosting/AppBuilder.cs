@@ -272,15 +272,6 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
         return Self;
     }
 
-    /// <summary>使用默认字体集合与默认整形器创建文本引擎（默认行为，通常不需要调用）。</summary>
-    [Obsolete("The default text engine is used automatically; remove the call. Use ConfigureFonts(...) to add fonts.")]
-    public TSelf UseDefaultTextEngine()
-    {
-        ThrowIfDisposed();
-        _textEngine = CreateDefaultTextEngine(null);
-        return Self;
-    }
-
     /// <summary>返回文本引擎，必要时用 <see cref="CreateFontCollection"/> 与 <see cref="ConfigureFonts"/> 创建。</summary>
     /// <param name="platform">已就绪的平台；平台提供自己的系统字体来源时（例如 iOS）用于创建字体集合。</param>
     protected TextEngine EnsureTextEngine(PlatformBackend? platform = null) => _textEngine ??= CreateDefaultTextEngine(platform);
@@ -386,7 +377,7 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
         var devTools = host.EnableDevTools(options);
         if (_announceRemoteDevTools && devTools.WebSocketEndpoint is { } endpoint)
         {
-            string? forwarding = DescribeRemoteDevToolsForwarding(endpoint.Port);
+            string? forwarding = DescribeRemoteDevToolsForwarding(endpoint.Port, endpoint.AbsolutePath);
             Console.WriteLine("AwAUI DevTools: remote inspection listening on " + endpoint + (forwarding is null ? "" : " — " + forwarding));
         }
     }
@@ -396,6 +387,10 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
     /// 默认 null（桌面直接连接本机端口）；移动端构建器返回各自的端口转发说明（见 <see cref="RemoteDevToolsForwarding"/>）。
     /// </summary>
     protected virtual string? DescribeRemoteDevToolsForwarding(int port) => null;
+
+    /// <summary>带自定义路径的远程检查转发说明；默认回落到 <see cref="DescribeRemoteDevToolsForwarding(int)"/>。</summary>
+    protected virtual string? DescribeRemoteDevToolsForwarding(int port, string path) =>
+        DescribeRemoteDevToolsForwarding(port);
 
     /// <summary>宿主创建完成后的额外配置（例如挂接主题或帧事件），可多次调用按顺序执行。</summary>
     public TSelf ConfigureHost(Action<UIHost> configure)
@@ -461,7 +456,7 @@ public abstract class AppBuilder<TSelf> : IDisposable where TSelf : AppBuilder<T
     /// 单视图平台由 <see cref="AttachSingleView(Func{AppHostContext, Application}, WindowImpl, PlatformBackend, RenderBackend, string[])"/>
     /// 分成挂载前后两段调用。
     /// </summary>
-    /// <param name="context">传给带上下文回调的对象；派生类可以传自己的子类（例如桌面的 <c>DesktopHostContext</c>）。</param>
+    /// <param name="context">传给带上下文回调的对象；派生类可以传自己的子类。</param>
     protected void ConfigureHostInstance(UIHost host, AppHostContext context, bool primary = true)
     {
         ConfigureHostBeforeMount(host, context, primary);

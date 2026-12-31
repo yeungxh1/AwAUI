@@ -37,11 +37,26 @@ internal static class ComponentResolver
         bool nullable = options.LanguageVersion >= LanguageVersion.CSharp8;
         bool supportsHotReloadHooks = HotReloadFeatureDetection.SupportsHotReloadHooks(compilation);
 
+        var baseComponentSymbol = compilation.GetTypeByMetadataName("AwAUI.UI.Component");
+        var hasCodeBehind = new bool[files.Length];
+        var omitBaseType = new bool[files.Length];
         var trees = new SyntaxTree[files.Length];
         for (int i = 0; i < files.Length; i++)
-            trees[i] = CSharpSyntaxTree.ParseText(files[i].Skeleton, options, path: files[i].Input.Path + ".skeleton.cs", cancellationToken: ct);
+        {
+            var f = files[i];
+            var existing = compilation.GetTypeByMetadataName(f.MetadataName);
+            if (existing is not null && existing.DeclaringSyntaxReferences.Length > 0)
+            {
+                hasCodeBehind[i] = true;
+                if (!f.HasInherits && baseComponentSymbol is not null && existing.BaseType is { } bt && DerivesFromOrIs(bt, baseComponentSymbol))
+                    omitBaseType[i] = true;
+            }
+            string skeletonText = omitBaseType[i] ? StripDefaultBaseFromSkeleton(f.Skeleton) : f.Skeleton;
+            trees[i] = CSharpSyntaxTree.ParseText(skeletonText, options, path: f.Input.Path + ".skeleton.cs", cancellationToken: ct);
+        }
         var withSkeletons = compilation.AddSyntaxTrees(trees);
-        var known = new Known(withSkeletons, GlobalUsingsOf(compilation));
+        var (globalUsings, globalStaticUsings) = GlobalUsingsOf(compilation);
+        var known = new Known(withSkeletons, globalUsings, globalStaticUsings);
         var awauiTypes = new HashSet<string>(StringComparer.Ordinal);
         foreach (var f in files) awauiTypes.Add(f.MetadataName);
 
@@ -53,13 +68,26 @@ internal static class ComponentResolver
         {
             ct.ThrowIfCancellationRequested();
             var f = files[i];
+            var ownerSymbol = withSkeletons.GetTypeByMetadataName(f.MetadataName);
             var tags = new List<ResolvedTag>(f.ComponentTags.Count);
+            Dictionary<string, INamedTypeSymbol>? resolvedTagTypes = null;
             foreach (var tag in f.ComponentTags)
-                tags.Add(new ResolvedTag(tag, ResolveTag(tag, f, withSkeletons, known)));
-            var classInfo = ClassInfo(f, trees[i], withSkeletons, known, awauiTypes, ct);
-            string hint = MarkupSourceGenerator.HintName(f.Input.RelativePath);
+            {
+                var type = ResolveTagType(tag, f, withSkeletons, known);
+                if (type is not null)
+                {
+                    (resolvedTagTypes ??= new Dictionary<string, INamedTypeSymbol>(StringComparer.Ordinal))[tag] = type;
+                    tags.Add(new ResolvedTag(tag, Describe(type, known)));
+                }
+                else
+                {
+                    tags.Add(new ResolvedTag(tag, ResolveHelperMethod(tag, f, ownerSymbol, withSkeletons, known)));
+                }
+            }
+            var classInfo = ClassInfo(f, trees[i], withSkeletons, known, awauiTypes, resolvedTagTypes, hasCodeBehind[i], omitBaseType[i], ct);
+            string hint = MarkupDeclarations.HintName(f.Input.RelativePath);
             for (int n = 2; !hintNames.Add(hint); n++)
-                hint = MarkupSourceGenerator.HintName(f.Input.RelativePath, n);
+                hint = MarkupDeclarations.HintName(f.Input.RelativePath, n);
             bool emitHr = f.Input.HotReloadHooks && supportsHotReloadHooks;
             result.Add(new ResolvedFile(f, new EquatableArray<ResolvedTag>(tags), classInfo, nullable, hint, emitHr));
         }
@@ -69,57 +97,83 @@ internal static class ComponentResolver
     /// <summary>运行时中用到的类型。</summary>
     sealed class Known
     {
-        public Known(Compilation c, ImmutableArray<string> globalUsings)
+        public Known(Compilation c, ImmutableArray<string> globalUsings, ImmutableArray<string> globalStaticUsings)
         {
             GlobalUsings = globalUsings;
+            GlobalStaticUsings = globalStaticUsings;
             Node = c.GetTypeByMetadataName("AwAUI.UI.Node");
             Component = c.GetTypeByMetadataName("AwAUI.UI.Component");
             ElementNode = c.GetTypeByMetadataName("AwAUI.UI.ElementNode");
             NodeList = c.GetTypeByMetadataName("AwAUI.UI.NodeList");
+            Fragment = c.GetTypeByMetadataName("AwAUI.UI.Fragment");
             ClassValue = c.GetTypeByMetadataName("AwAUI.UI.ClassValue");
             StyleValue = c.GetTypeByMetadataName("AwAUI.UI.StyleValue");
             State = c.GetTypeByMetadataName("AwAUI.UI.State`1");
             Computed = c.GetTypeByMetadataName("AwAUI.UI.Computed`1");
+            Ref = c.GetTypeByMetadataName("AwAUI.UI.Ref`1");
             AttributeDictionary = c.GetTypeByMetadataName("AwAUI.UI.AttributeDictionary");
             CaptureUnmatched = c.GetTypeByMetadataName("AwAUI.UI.CaptureUnmatchedAttributesAttribute");
+            IEnumerableT = c.GetTypeByMetadataName("System.Collections.Generic.IEnumerable`1");
+            IReadOnlyListT = c.GetTypeByMetadataName("System.Collections.Generic.IReadOnlyList`1");
+            IReadOnlyCollectionT = c.GetTypeByMetadataName("System.Collections.Generic.IReadOnlyCollection`1");
+            ReadOnlySpanT = c.GetTypeByMetadataName("System.ReadOnlySpan`1");
         }
 
         public INamedTypeSymbol? Node { get; }
         public INamedTypeSymbol? Component { get; }
         public INamedTypeSymbol? ElementNode { get; }
         public INamedTypeSymbol? NodeList { get; }
+        public INamedTypeSymbol? Fragment { get; }
         public INamedTypeSymbol? ClassValue { get; }
         public INamedTypeSymbol? StyleValue { get; }
         public INamedTypeSymbol? State { get; }
         public INamedTypeSymbol? Computed { get; }
+        public INamedTypeSymbol? Ref { get; }
         public INamedTypeSymbol? AttributeDictionary { get; }
         public INamedTypeSymbol? CaptureUnmatched { get; }
+        public INamedTypeSymbol? IEnumerableT { get; }
+        public INamedTypeSymbol? IReadOnlyListT { get; }
+        public INamedTypeSymbol? IReadOnlyCollectionT { get; }
+        public INamedTypeSymbol? ReadOnlySpanT { get; }
 
         /// <summary>项目里的 <c>global using</c>（SDK 隐式 using 与手写的全局 using），按出现顺序。</summary>
         public ImmutableArray<string> GlobalUsings { get; }
+
+        /// <summary>项目里的 <c>global using static</c> 类型名，按出现顺序。</summary>
+        public ImmutableArray<string> GlobalStaticUsings { get; }
     }
 
     static readonly ConditionalWeakTable<Compilation, GlobalUsingsInfo> s_globalUsings = new();
 
     sealed class GlobalUsingsInfo
     {
-        public GlobalUsingsInfo(ImmutableArray<string> names) => Names = names;
+        public GlobalUsingsInfo(ImmutableArray<string> names, ImmutableArray<string> staticNames)
+        {
+            Names = names;
+            StaticNames = staticNames;
+        }
 
         public ImmutableArray<string> Names { get; }
+        public ImmutableArray<string> StaticNames { get; }
     }
 
     /// <summary>
-    /// 收集项目级全局导入（<c>&lt;Using Include="..." /&gt;</c> 生成的 <c>global using</c> 或手写的全局 using 语句）。
+    /// 收集项目级全局导入（<c>&lt;Using Include="..." /&gt;</c> 生成的 <c>global using</c> 或手写的全局 using 语句，含 <c>global using static</c>）。
     /// 生成的 C# 与项目在同一编译中，本来就能看到这些 using，这里只是把它们加入标签解析的候选。
     /// </summary>
-    static ImmutableArray<string> GlobalUsingsOf(Compilation compilation) =>
-        s_globalUsings.GetValue(compilation, static c => new GlobalUsingsInfo(CollectGlobalUsings(c))).Names;
+    static (ImmutableArray<string> Names, ImmutableArray<string> StaticNames) GlobalUsingsOf(Compilation compilation)
+    {
+        var info = s_globalUsings.GetValue(compilation, static c => CollectGlobalUsings(c));
+        return (info.Names, info.StaticNames);
+    }
 
-    static ImmutableArray<string> CollectGlobalUsings(Compilation compilation)
+    static GlobalUsingsInfo CollectGlobalUsings(Compilation compilation)
     {
         const string GlobalPrefix = "global::";
         var usings = new List<string>();
+        var staticUsings = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var seenStatic = new HashSet<string>(StringComparer.Ordinal);
         foreach (var tree in compilation.SyntaxTrees)
         {
             // 只解析根节点：global using 不能出现在命名空间内
@@ -127,15 +181,23 @@ internal static class ComponentResolver
             foreach (var directive in root.Usings)
             {
                 if (!directive.GlobalKeyword.IsKind(SyntaxKind.GlobalKeyword)) continue;
-                // 别名与 static using 不引入命名空间
-                if (directive.Alias is not null || directive.StaticKeyword.IsKind(SyntaxKind.StaticKeyword)) continue;
+                if (directive.Alias is not null) continue;
                 string? name = directive.Name?.ToString();
                 if (string.IsNullOrEmpty(name)) continue;
                 if (name!.StartsWith(GlobalPrefix, StringComparison.Ordinal)) name = name.Substring(GlobalPrefix.Length);
-                if (seen.Add(name)) usings.Add(name);
+                if (directive.StaticKeyword.IsKind(SyntaxKind.StaticKeyword))
+                {
+                    if (seenStatic.Add(name)) staticUsings.Add(name);
+                }
+                else
+                {
+                    if (seen.Add(name)) usings.Add(name);
+                }
             }
         }
-        return usings.Count == 0 ? ImmutableArray<string>.Empty : usings.ToImmutableArray();
+        return new GlobalUsingsInfo(
+            usings.Count == 0 ? ImmutableArray<string>.Empty : usings.ToImmutableArray(),
+            staticUsings.Count == 0 ? ImmutableArray<string>.Empty : staticUsings.ToImmutableArray());
     }
 
     // ------------------------------------------------------------ 组件标签
@@ -149,7 +211,7 @@ internal static class ComponentResolver
     /// 内置命名空间插在用户 using 之后：显式 <c>@using</c> 与项目级全局 using 优先，其次是 <c>AwAUI.Controls</c>，最后才默认导入的
     /// <c>AwAUI.UI</c>。编译中没有引用相应程序集时（如只引用 AwAUI.UI 的测试）这些候选自然落空。
     /// </summary>
-    static ComponentInfo? ResolveTag(string tag, FileDeclaration f, Compilation c, Known known)
+    static INamedTypeSymbol? ResolveTagType(string tag, FileDeclaration f, Compilation c, Known known)
     {
         if (known.Node is null) return null;
         var candidates = new List<string>();
@@ -175,9 +237,157 @@ internal static class ComponentResolver
         {
             var type = c.GetTypeByMetadataName(name);
             if (type is null || !DerivesFrom(type, known.Node)) continue;
-            return Describe(type, known);
+            return type;
         }
         return null;
+    }
+
+    /// <summary>
+    /// 当标签未能解析为 <c>AwAUI.UI.Node</c> 派生类型时，按「本组件及基类方法 → <c>@using static</c> / <c>global using static</c>
+    /// → 限定静态类方法（如 <c>&lt;Layout.Column&gt;</c>）」解析返回 <c>Node</c> 的辅助方法（Issue #309）。
+    /// </summary>
+    static ComponentInfo? ResolveHelperMethod(string tag, FileDeclaration f, INamedTypeSymbol? ownerSymbol, Compilation c, Known known)
+    {
+        if (known.Node is null) return null;
+        int tick = tag.IndexOf('`');
+        string rawName = tick >= 0 ? tag.Substring(0, tick) : tag;
+        int arity = 0;
+        if (tick >= 0 && !int.TryParse(tag.Substring(tick + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out arity))
+            return null;
+
+        ISymbol within = (ISymbol?)ownerSymbol ?? c.Assembly;
+        int lastDot = rawName.LastIndexOf('.');
+        if (lastDot > 0)
+        {
+            string typePart = rawName.Substring(0, lastDot);
+            string methodName = rawName.Substring(lastDot + 1);
+            var targetType = ResolveAnyType(typePart, f, c, known);
+            if (targetType is null) return null;
+            var methods = CollectHelperOverloads(targetType, methodName, arity, staticOnly: true, within, c, known);
+            if (methods.Count == 0) return null;
+            string call = "global::" + targetType.ToDisplayString(NameFormat) + "." + methodName;
+            return new ComponentInfo(call, Array.Empty<PropInfo>(), isElement: false, captureUnmatchedProp: null,
+                helperMethod: new HelperMethodInfo(call, methods));
+        }
+
+        if (ownerSymbol is not null)
+        {
+            var own = CollectHelperOverloads(ownerSymbol, rawName, arity, staticOnly: false, within, c, known);
+            if (own.Count > 0)
+            {
+                return new ComponentInfo(rawName, Array.Empty<PropInfo>(), isElement: false, captureUnmatchedProp: null,
+                    helperMethod: new HelperMethodInfo(rawName, own));
+            }
+        }
+
+        var staticCandidates = new List<string>(f.StaticUsings.Count + known.GlobalStaticUsings.Length);
+        foreach (var s in f.StaticUsings) staticCandidates.Add(s);
+        foreach (var s in known.GlobalStaticUsings) staticCandidates.Add(s);
+        var seenTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var rawStatic in staticCandidates)
+        {
+            string typeName = CSharpEmitter.StripGlobalPrefix(rawStatic.Trim());
+            var staticType = ResolveAnyType(typeName, f, c, known);
+            if (staticType is null || !seenTypes.Add(staticType)) continue;
+            var methods = CollectHelperOverloads(staticType, rawName, arity, staticOnly: true, within, c, known);
+            if (methods.Count > 0)
+            {
+                string call = "global::" + staticType.ToDisplayString(NameFormat) + "." + rawName;
+                return new ComponentInfo(call, Array.Empty<PropInfo>(), isElement: false, captureUnmatchedProp: null,
+                    helperMethod: new HelperMethodInfo(call, methods));
+            }
+        }
+        return null;
+    }
+
+    static INamedTypeSymbol? ResolveAnyType(string typeName, FileDeclaration f, Compilation c, Known known)
+    {
+        var candidates = new List<string>();
+        if (typeName.IndexOf('.') >= 0) candidates.Add(typeName);
+        string ns = f.Namespace;
+        if (ns.Length > 0) candidates.Add(ns + "." + typeName);
+        int explicitCount = Math.Max(0, Math.Min(f.ExplicitUsingCount, f.Usings.Count));
+        for (int i = 0; i <= f.Usings.Count; i++)
+        {
+            if (i == explicitCount && typeName.IndexOf('.') < 0)
+            {
+                foreach (var global in known.GlobalUsings) candidates.Add(global + "." + typeName);
+                foreach (var configured in f.Input.TagNamespaces) candidates.Add(configured + "." + typeName);
+                foreach (var system in f.Input.BuiltInNamespaces) candidates.Add(system + "." + typeName);
+            }
+            if (i < f.Usings.Count) candidates.Add(f.Usings[i] + "." + typeName);
+        }
+        for (int dot = ns.LastIndexOf('.'); dot > 0; dot = ns.LastIndexOf('.', dot - 1))
+            candidates.Add(ns.Substring(0, dot) + "." + typeName);
+        candidates.Add(typeName);
+        foreach (var name in candidates)
+        {
+            var type = c.GetTypeByMetadataName(name);
+            if (type is not null) return type;
+        }
+        return null;
+    }
+
+    static List<HelperOverloadInfo> CollectHelperOverloads(
+        INamedTypeSymbol type, string methodName, int arity, bool staticOnly, ISymbol within, Compilation c, Known known)
+    {
+        var overloads = new List<HelperOverloadInfo>();
+        var seenSignatures = new HashSet<string>(StringComparer.Ordinal);
+        for (var t = type; t is not null; t = t.BaseType)
+        {
+            foreach (var member in t.GetMembers(methodName))
+            {
+                if (member is not IMethodSymbol m || m.MethodKind != MethodKind.Ordinary) continue;
+                if (staticOnly && !m.IsStatic) continue;
+                if (m.TypeParameters.Length != arity) continue;
+                if (!c.IsSymbolAccessibleWithin(m, within)) continue;
+                if (m.ReturnType is not INamedTypeSymbol ret || !DerivesFromOrIs(ret, known.Node!)) continue;
+
+                var sigKey = new System.Text.StringBuilder();
+                var parameters = new List<HelperParamInfo>(m.Parameters.Length);
+                bool unsupportedRefKind = false;
+                foreach (var p in m.Parameters)
+                {
+                    if (p.RefKind is RefKind.Out or RefKind.Ref)
+                    {
+                        unsupportedRefKind = true;
+                        break;
+                    }
+                    var childKind = HelperChildrenKindOf(p.Type, known);
+                    var propKind = childKind is HelperChildrenKind.NodeList or HelperChildrenKind.NodeArray or HelperChildrenKind.NodeEnumerable or HelperChildrenKind.Fragment
+                        ? PropKind.Slot
+                        : KindOf(p.Type, known);
+                    string paramType = p.Type.ToDisplayString(TypeFormat);
+                    sigKey.Append(p.Name).Append(':').Append(paramType).Append(';');
+                    parameters.Add(new HelperParamInfo(p.Name, propKind, paramType, p.HasExplicitDefaultValue, p.IsParams, childKind));
+                }
+                if (unsupportedRefKind) continue;
+                if (!seenSignatures.Add(sigKey.ToString())) continue;
+
+                bool returnsElement = known.ElementNode is not null && DerivesFromOrIs(ret, known.ElementNode);
+                bool returnsNullable = m.ReturnNullableAnnotation == NullableAnnotation.Annotated;
+                overloads.Add(new HelperOverloadInfo(parameters, returnsElement, returnsNullable));
+            }
+        }
+        return overloads;
+    }
+
+    static HelperChildrenKind HelperChildrenKindOf(ITypeSymbol type, Known known)
+    {
+        if (known.Node is null) return HelperChildrenKind.None;
+        if (Is(type, known.NodeList)) return HelperChildrenKind.NodeList;
+        if (Is(type, known.Fragment)) return HelperChildrenKind.Fragment;
+        if (SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, known.Node)) return HelperChildrenKind.Node;
+        if (type is IArrayTypeSymbol arr && SymbolEqualityComparer.Default.Equals(arr.ElementType.OriginalDefinition, known.Node))
+            return HelperChildrenKind.NodeArray;
+        if (type is INamedTypeSymbol named && named.TypeArguments.Length == 1
+            && SymbolEqualityComparer.Default.Equals(named.TypeArguments[0].OriginalDefinition, known.Node))
+        {
+            if (Is(named, known.ReadOnlySpanT)) return HelperChildrenKind.NodeArray;
+            if (Is(named, known.IEnumerableT) || Is(named, known.IReadOnlyListT) || Is(named, known.IReadOnlyCollectionT))
+                return HelperChildrenKind.NodeEnumerable;
+        }
+        return HelperChildrenKind.None;
     }
 
     static ComponentInfo Describe(INamedTypeSymbol type, Known known)
@@ -247,7 +457,19 @@ internal static class ComponentResolver
 
     // ------------------------------------------------------------ 本组件
 
-    static ComponentClassInfo? ClassInfo(FileDeclaration f, SyntaxTree skeleton, Compilation c, Known known, HashSet<string> awauiTypes, CancellationToken ct)
+    static string StripDefaultBaseFromSkeleton(string skeleton)
+    {
+        string needle = " : " + CSharpEmitter.DefaultBase;
+        int idx = skeleton.IndexOf(needle, StringComparison.Ordinal);
+        if (idx < 0) return skeleton;
+        int after = idx + needle.Length;
+        if (after < skeleton.Length && skeleton[after] == ',')
+            return skeleton.Substring(0, idx) + " :" + skeleton.Substring(after + 1);
+        return skeleton.Substring(0, idx) + skeleton.Substring(after);
+    }
+
+    static ComponentClassInfo? ClassInfo(FileDeclaration f, SyntaxTree skeleton, Compilation c, Known known, HashSet<string> awauiTypes,
+        Dictionary<string, INamedTypeSymbol>? resolvedTagTypes, bool omitAccessibility, bool omitBaseType, CancellationToken ct)
     {
         var symbol = c.GetTypeByMetadataName(f.MetadataName);
         if (symbol is null || known.Component is null) return null;
@@ -269,9 +491,12 @@ internal static class ComponentResolver
         }
         var declared = DeclaredGlue(symbol);
 
-        // @bind 目标：在骨架的探针方法体内推测绑定，类型为 State<T> 的按 State 展开
+        // @bind 目标与组件实例 @ref 站点：在骨架的探针方法体内推测绑定
         var stateTargets = new List<string>();
-        if (f.BindTargets.Count > 0 && known.State is not null)
+        var componentRefTargets = new List<string>();
+        bool needBindProbe = f.BindTargets.Count > 0 && known.State is not null;
+        bool needRefProbe = f.ComponentRefTargets.Count > 0 && known.Ref is not null && resolvedTagTypes is not null;
+        if (needBindProbe || needRefProbe)
         {
             var model = c.GetSemanticModel(skeleton);
             var probe = skeleton.GetRoot(ct).DescendantNodes().OfType<MethodDeclarationSyntax>()
@@ -279,18 +504,70 @@ internal static class ComponentResolver
             if (probe?.Body is { } body)
             {
                 int position = body.OpenBraceToken.Span.End;
-                foreach (var target in f.BindTargets)
+                if (needBindProbe)
                 {
-                    var expr = SyntaxFactory.ParseExpression(target);
-                    var type = model.GetSpeculativeTypeInfo(position, expr, SpeculativeBindingOption.BindAsExpression).Type;
-                    if (type is INamedTypeSymbol named && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, known.State))
-                        stateTargets.Add(target);
+                    foreach (var target in f.BindTargets)
+                    {
+                        var expr = SyntaxFactory.ParseExpression(target);
+                        var type = model.GetSpeculativeTypeInfo(position, expr, SpeculativeBindingOption.BindAsExpression).Type;
+                        if (type is INamedTypeSymbol named && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, known.State))
+                            stateTargets.Add(target);
+                    }
+                }
+                if (needRefProbe)
+                {
+                    foreach (var site in f.ComponentRefTargets)
+                    {
+                        int sep = site.IndexOf('\0');
+                        if (sep <= 0) continue;
+                        string tagKey = site.Substring(0, sep);
+                        string refExpr = site.Substring(sep + 1);
+                        if (!resolvedTagTypes!.TryGetValue(tagKey, out var compType)) continue;
+                        if (known.ElementNode is not null && DerivesFrom(compType, known.ElementNode)) continue;
+                        var refProp = FindWritablePublicProp(compType, "Ref", known.Node!);
+                        if (refProp is null) continue; // 无自带 Ref 属性的组件默认已走 Component.SetRef
+                        var expr = SyntaxFactory.ParseExpression(refExpr);
+                        var exprType = model.GetSpeculativeTypeInfo(position, expr, SpeculativeBindingOption.BindAsExpression).Type;
+                        if (exprType is not INamedTypeSymbol named || !SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, known.Ref))
+                            continue;
+                        if (c.ClassifyCommonConversion(exprType, refProp.Type).IsImplicit) continue;
+                        if (IsAssignableToComponentRef(compType, named.TypeArguments[0]))
+                            componentRefTargets.Add(site);
+                    }
                 }
             }
         }
 
         return new ComponentClassInfo(props, baseHasGlue,
-            (declared & 1) != 0, (declared & 2) != 0, (declared & 4) != 0, stateTargets, ReactiveMembers(symbol, known), alwaysRebuild, symbol.IsSealed);
+            (declared & 1) != 0, (declared & 2) != 0, (declared & 4) != 0, stateTargets, ReactiveMembers(symbol, known), alwaysRebuild, symbol.IsSealed, componentRefTargets,
+            omitAccessibility, omitBaseType);
+    }
+
+    static IPropertySymbol? FindWritablePublicProp(INamedTypeSymbol type, string propName, INamedTypeSymbol stopAt)
+    {
+        for (var t = type; t is not null && !SymbolEqualityComparer.Default.Equals(t, stopAt); t = t.BaseType)
+        {
+            foreach (var m in t.GetMembers(propName))
+            {
+                if (m is IPropertySymbol p && !p.IsStatic && !p.IsIndexer
+                    && p.DeclaredAccessibility == Accessibility.Public
+                    && p.SetMethod is { DeclaredAccessibility: Accessibility.Public })
+                    return p;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>组件类型 <paramref name="compType"/>（含开放泛型定义）的实例能否赋给 <c>Ref&lt;target&gt;</c>。</summary>
+    static bool IsAssignableToComponentRef(INamedTypeSymbol compType, ITypeSymbol target)
+    {
+        if (target is not INamedTypeSymbol namedTarget) return false;
+        var targetDef = namedTarget.OriginalDefinition;
+        for (var t = compType; t is not null; t = t.BaseType)
+            if (SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, targetDef)) return true;
+        foreach (var iface in compType.AllInterfaces)
+            if (SymbolEqualityComparer.Default.Equals(iface.OriginalDefinition, targetDef)) return true;
+        return false;
     }
 
     /// <summary>本类及其组件基类链上类型为 State&lt;T&gt; / Computed&lt;T&gt; 的实例字段与属性（按名称排序，保证增量生成的缓存稳定）。</summary>

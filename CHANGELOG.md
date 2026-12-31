@@ -2,6 +2,56 @@
 
 本文件记录 AwAUI 的已发布版本变更。版本号遵循语义化版本。
 
+## [0.4.0] - 2026-12-31
+
+AwAUI 0.4.0 正式版发布。本版本清理并统一了一批早期兼容属性与已弃用入口（详见下方破坏性变更与 [0.3 → 0.4 迁移指南](docs/migration-0.4.md)），带来文件选择/富文本粘贴与拖拽排序、`.awaui` 标记语言增强（`@ref` 组件引用、容器辅助标签、链接文件与祖先 `_Imports.awaui` 自动发现）、IDE F7 视图切换与 Rider 原生格式化、Win32 DirectComposition 透明 WebView2 托管，以及覆盖 macOS/Metal 启动内存与绘制批处理、CSS/Flex 布局、文本、响应式绑定、DataGrid 与 Browser/WebGL 滚动的全栈性能优化。
+
+### 破坏性变更
+
+- Controls 的 `CheckBox`、`ComboBox`、`MaskedTextBox`、`NumericUpDown`、`RadioButton`、`Slider`、`TextBox` 统一使用 `Disabled`。将 `IsEnabled = enabled` 改为 `Disabled = !enabled`；原来同时设置两者时用 `Disabled = disabled || !enabled`。`NumericUpDown.IsReadOnly` 改用 `ReadOnly`，只读状态也阻止键盘调值。
+- Shadcn `Calendar` 与 `DatePicker`：`FromDate` / `ToDate` 改用 `MinDate` / `MaxDate`，`IsDateDisabled` 改用 `DisabledDates`（多个条件用 `||` 合并）。仅 `Calendar`：`Month` / `DefaultMonth` 改用 `DisplayDate` / `DefaultDisplayDate`，`MonthChanged` 与 `OnMonthChange` 请合并到 `DisplayDateChanged`，`ShowWeekNumber` 改用 `ShowWeekNumbers`。
+- Shadcn `Combobox` 不再转换 `Command` 子组件。请直接传入 `ComboboxItem`、`ComboboxGroup`（`Heading` 改为 `Label`）、`ComboboxSeparator`、`ComboboxEmpty`，移除 `CommandList` 外层。`Combobox.ShowClear` 改用 `Clearable`。`DataTableColumn<T>.Sortable` 改用 `EnableSorting`。
+- `TextBox`、`MaskedTextBox` 的 `IsReadOnly` 改用 `ReadOnly`，`TextBox.IsInvalid` 改用 `Invalid`。原先同时设置新旧属性时，请将两个条件用 `||` 合并。`FormFieldState.ValidationMessage` 改用 `Error`。
+- Shadcn 的 `TraceLabel`、`TraceItem`、`TraceTrigger`、`TraceContent` 分别改用 `TraceTitle`、`TraceCollapsible`、`TraceCollapsibleTrigger`、`TraceCollapsibleContent`；`TraceContent.ForceMount` 改用 `TraceCollapsibleContent.KeepMounted`。
+- `Resource<T>` 和 `AsyncResource<T>` 的 `Refresh()` 改用 `Reload()`。
+- 桌面端 `ConfigureHost` 统一使用 `AppHostContext`，移除空子类 `DesktopHostContext`。`UseGpuRenderer(bool preferGpu = true)` 与 `UseAppId(string appId, string? displayName = null, string? iconUri = null)` 分别合并原有重载。普通调用方式不变；引用旧签名的程序集需重新编译，绑定旧签名的方法组请改用 lambda。
+- `NodeList.Add` 统一接收 `Node?`，字符串仍隐式转换为文本节点，`null` 仍被忽略。使用命名参数的调用请将 `text:` 改为 `node:`。
+- `ElementTreeObserver.OnChildMoved` 只保留三参数版本。重写时请添加 `Element? before`，为 `null` 表示移到末尾。
+- 移除 `CSharpEmitOptions.EmitLineDirectives`，请设置 `LineDirectiveMode`：`false` 对应 `None`，`true` 对应 `Classic`（默认）。
+- `Element.GetBoundingRect()` 改用 `BoundingRect` 属性。
+- `DamageRegion.Merge(rect)` 改用 `Union(rect)`；`AwAUI.Diagnostics.Inspection.SourceLocation.FilePath` 改用 `File`。
+- 移除已弃用的 `UsePlatformDetect()`、`UseDefaultTextEngine()`、`AwAppBuilder.Run(Node)` 和 `AwApp.Run(...)`，以及 `Window` 和 `UIRoot` 上的六个平台服务快捷属性。请参阅[迁移表](docs/getting-started.md#10-从旧写法迁移)。
+- `HotReloadFeature.LegacyEnvironmentVariableName` 不再公开，请使用 `HotReloadFeature.EnvironmentVariableName`。运行时仍读取旧环境变量 `AwAUI_HOTRELOAD`。
+
+### 新特性
+
+- **`.awaui` 标记语言与组件能力增强（#307、#308、#309、#330）**：
+  - 支持在继承自 `Component` 的自定义控件上使用 `@ref` 获取组件实例引用（#330）；
+  - 允许 `Node` 辅助方法作为带子节点的标记容器标签使用（#309）；
+  - 为 `internal` 等非公开组件保留 code-behind 可访问性与基类声明（#308）；
+  - 自动发现链接的 `.awaui` 文件、`AwAUIMarkupSourceDir` 与祖先目录 `_Imports.awaui`（#307），并在文档与 `MarkupCookbook` 中补充示例。
+- **文件选择、富文本粘贴与拖拽排序**：统一文件选择、拖放与粘贴校验，新增文件输入控件、递归目录读取、虚拟附件、声明式拖拽源、插入指示反馈与边缘自动滚动（覆盖各支持后端与 `ControlCatalog` 示例）。
+- **Win32 WebView2 DirectComposition 与透明背景支持**：在 Win32 / D3D11 下支持通过 DirectComposition 托管 `WebView2` 并正确合成透明背景。
+- **IDE 工具链与格式化增强（#311、#323、#335）**：
+  - 新增 F7 快捷键在 `.awaui` 标记、生成代码与 code-behind 之间切换，补齐符号映射与行号精确的检查跳转（#323）；
+  - JetBrains Rider 插件支持对 `.awaui` 文件执行原生 Reformat Code（#335）；
+  - 完善 `awaui format` 参数、目录过滤、LSP 选项与配套文档（#311）。
+- **Shadcn 组件库与文档**：扩展 `ShadcnGallery` 组件与 AI 示例、源码查看、搜索导航并统一菜单样式与交互；新增中文教程《使用 CSS 构建原生应用》。
+
+### 性能优化
+
+- **macOS / Metal 启动内存与渲染管线快路径**：新增 `-p:AwAUILowMemory=true` macOS NativeAOT 低内存预设、Metal 纯色计算管线快路径、字形与图集工作集缓存、`ObjCNameCache` 以及启动呈现与帧时钟初始化优化；同步压缩 `ElementBinding` / `ReactiveCell` / `State` 响应式绑定存储与传播开销，优化滚动命中/文本几何缓存、直接 ASCII 重排与单叶 Flex / CSS 声明快路径。
+- **Browser / WebGL 滚动与无障碍优化（#338）**：降低滚动与 ARIA 无障碍同步开销，复用平移裁剪遮罩与阴影覆盖，特化 WebGL 常见批次以减少首次绘制停顿。
+- **CSS / 布局 / 光栅渲染优化（#312）**：优化兄弟选择器批处理与嵌套暂停/恢复、关系型样式失效、嵌套 ink 边界及 `ComputedStyle.DiffGroups`；小尺寸多段描边优先走 `PathMaskCache`（#312）。
+- **`DataGrid` 与 DevTools 性能提升（#317、#332）**：复用行滚动期间通过快速内联样式、缓存单元格属性与命中缓冲区复用大幅削减分配（#317）；选择变更时跳过未变化行重建与单元格重读（#332）；加固 DevTools 多客户端 WebSocket 传输并改为延迟布局追踪。
+
+### 修复与改进
+
+- **Win32 与 macOS 平台修复（#289、#315、#319、#320、#337）**：Win11 `ExtendClientArea` 常规态保留顶部 1px 内边距以兼容 Snap Layouts（#289）；修复跨显示器首次摆放双重 DPI 缩放（#320）、切换 `ExcludeFromCapture` 后客户区几何刷新（#315）以及非打包应用 Toast 通知的 AUMID、生命周期与激活回调（#319）；macOS 通知权限回调块改为持久化存储防止提前回收（#337）。
+- **HarmonyOS 平台与媒体修复（#318、#327、#328）**：支持 GLES 有效呈现区域与诊断（#318）；本地媒体改用 `OH_AVPlayer_SetFDSource` 并防止延迟初始化回调回退状态（#327、#328）；修复 IME 线程安全、物理屏幕光标矩形、焦点返回重连以及右键原生文本编辑菜单与 `ContextMenu` 光标保留；可选化 NAPI 分享处理器并暴露 `IShareService.IsSupported`。
+- **控件、`DataGrid` 与文本排版修复（#321、#325、#326、#331、#332、#333）**：可变字体将 `FontWeight` 映射至 `wght` 轴并基于有效变体判断伪粗体（#333）；`DataGrid` 保留单元格实时状态与几何（#332）、保持组件表头与列绑定（#331）、支持最后一格按 Tab 移出（#325）并通过 `aria-activedescendant` 与 `RowAriaLabel` 暴露行焦点无障碍信息（#321）；日历与日期选择器保留 `null` 日期（#326）；聚焦元素禁用时清除焦点并停止按键路由。
+- **LSP / 标记编译器 / DevTools 修复（#310、#334、#336、#340）**：LSP 跨文件合成 `.cs` 中的 `[State]`/`[Motion]`/`[Computed]` 成员（#340）、组件属性补全限定枚举成员（#334）、共享声明解析并保留链接文件与响应式导航；简写片段支持 `AW4008` 检查并引导带键 `<Fragment>`（#310）；DevTools 样式面板保留已禁用声明以便随时重新勾选（#336）；Rider 本地构建纳入调试器 API。
+
 ## [0.3.32] - 2026-12-29
 
 `0.3` 系列的第 32 个补丁版，新增基于 `UseRemoteDevTools()` 通道的 Android / 移动端及远程设备热重载支持，无需 `DOTNET_STARTUP_HOOKS` 即可在非 AOT CoreCLR Debug 构建上热替换 `.awaui`、`.css` 与纯 C# 组件并保留组件状态。
@@ -663,7 +713,7 @@ AwAUI 0.3.0 正式版发布。本版本整合了 `0.3.0-preview.1` 与 `0.3.0-pr
 | `AppBuilder.UseDefaultTextEngine()` | 删除调用（默认文本引擎自动生效）；追加字体用 `ConfigureFonts(...)` |
 | `AwAppBuilder.UsePlatformDetect()` | 删除调用（平台检测是默认行为） |
 | `AwAppBuilder.Run(Node root)` | `Run<TRoot>(args)`，或 `Run(args, context => root)` |
-| `UIHost.Run(...)` | `AwAppBuilder.Create().Run<TRoot>(args)`（或其他平台的构建器）；没有消息循环时用 `UIHost.CreateHost(...)` |
+| `AwApp.Run(...)` | `AwAppBuilder.Create().Run<TRoot>(args)`（或其他平台的构建器）；没有消息循环时用 `AwApp.CreateHost(...)` |
 | `Window.StorageProvider` / `Launcher` / `Notifications` / `MenuBar` | `Platform.Files` / `Platform.Launcher` / `Platform.Notifications` / `Platform.MenuBar` |
 | `UIRoot.StorageProvider` / `UIRoot.Launcher` | `Platform.Files` / `Platform.Launcher` |
 | 环境变量 `AwAUI_HOTRELOAD` | `AWAUI_HOTRELOAD`（旧名仍会读取） |

@@ -99,6 +99,9 @@ internal static unsafe class Program
         Section("7. owner / modal windows", CheckOwnerModal);
         Section("8. LCD text opt-in", CheckLcdTextOptIn);
         Section("9. share (WinRT DataTransferManager, hand-written vtables)", CheckShare);
+        Section("10. notifications (WinRT Toast, unpackaged AUMID, COM CustomActivator)", CheckNotifications);
+        Section("11. ExcludeFromCapture geometry preservation (#315)", CheckExcludeFromCapture);
+        Section("12. ExtendClientArea Snap Layouts top inset & hit-test (#289)", CheckExtendClientAreaSnapLayouts);
 
         // 关掉所有剩余窗口
         while (s_platform.Windows.Count > 0)
@@ -113,6 +116,197 @@ internal static unsafe class Program
             try { Ole32.OleUninitialize(); }
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { }
         }
+    }
+
+    static void CheckExcludeFromCapture()
+    {
+        using var win = NewWindow(new WindowOptions
+        {
+            Title = "AwAUI ExcludeFromCapture smoke",
+            Size = new Size(480, 320),
+            StartupLocation = WindowStartupLocation.CenterScreen,
+        });
+        var events = new SmokeEvents();
+        win.Events = events;
+        if (!win.Capabilities.HasFlag(WindowCapabilities.ExcludeFromCapture))
+        {
+            Console.WriteLine("    [SKIP] 11.1 ExcludeFromCapture unsupported on this Windows build");
+            return;
+        }
+
+        win.Show();
+        Pump(80);
+        var surface = (IWin32WindowSurface)win.Surface;
+
+        // 1. 可见普通窗口：false -> true -> false 须保持客户区/外框尺寸不变、不派发伪造 OnResized、递增呈现重置代次
+        RECT rectBefore;
+        NativeSmoke.GetWindowRect(win.Handle, &rectBefore);
+        var clientBefore = win.ClientPixelSize;
+        int resizesBefore = events.Resizes;
+        long genBefore = surface.PresentationResetGeneration;
+
+        Check(win.SetExcludeFromCapture(true), "11.1 SetExcludeFromCapture(true) succeeds on visible window");
+        Check(win.SetExcludeFromCapture(false), "11.2 SetExcludeFromCapture(false) succeeds on visible window");
+        Pump(50);
+
+        RECT rectAfter;
+        NativeSmoke.GetWindowRect(win.Handle, &rectAfter);
+        Check(rectAfter.Width == rectBefore.Width && rectAfter.Height == rectBefore.Height,
+            "11.3 normal window outer size preserved after display-affinity nudge",
+            $"before={rectBefore.Width}x{rectBefore.Height} after={rectAfter.Width}x{rectAfter.Height}");
+        Check(win.ClientPixelSize == clientBefore,
+            "11.4 normal window client size preserved after display-affinity nudge",
+            $"before={clientBefore} after={win.ClientPixelSize}");
+        Check(events.Resizes == resizesBefore,
+            "11.5 transient display-affinity nudge emits no spurious OnResized callbacks",
+            $"before={resizesBefore} after={events.Resizes}");
+        Check(surface.PresentationResetGeneration >= genBefore + 2,
+            "11.6 PresentationResetGeneration incremented for both transitions",
+            $"before={genBefore} after={surface.PresentationResetGeneration}");
+
+        // 2. 最大化窗口：切换后仍保持最大化与原尺寸，不派发伪造 OnResized
+        win.SetWindowState(WindowState.Maximized);
+        Pump(80);
+        NativeSmoke.GetWindowRect(win.Handle, &rectBefore);
+        clientBefore = win.ClientPixelSize;
+        resizesBefore = events.Resizes;
+
+        Check(win.SetExcludeFromCapture(true), "11.7 SetExcludeFromCapture(true) succeeds on maximized window");
+        Check(win.SetExcludeFromCapture(false), "11.8 SetExcludeFromCapture(false) succeeds on maximized window");
+        Pump(50);
+
+        NativeSmoke.GetWindowRect(win.Handle, &rectAfter);
+        Check(win.WindowState == WindowState.Maximized, "11.9 maximized window remains maximized after nudge", win.WindowState.ToString());
+        Check(rectAfter.Width == rectBefore.Width && rectAfter.Height == rectBefore.Height && win.ClientPixelSize == clientBefore,
+            "11.10 maximized window geometry preserved after nudge",
+            $"win={rectAfter.Width}x{rectAfter.Height} client={win.ClientPixelSize}");
+        Check(events.Resizes == resizesBefore,
+            "11.11 maximized display-affinity nudge emits no spurious OnResized callbacks",
+            $"before={resizesBefore} after={events.Resizes}");
+
+        // 3. 隐藏期间切换：延迟到再次 Show() 后补做轻推并递增 PresentationResetGeneration
+        win.SetWindowState(WindowState.Normal);
+        Pump(60);
+        win.Hide();
+        Pump(40);
+        Check(win.SetExcludeFromCapture(true), "11.12 SetExcludeFromCapture(true) succeeds while hidden");
+        long genWhileHidden = surface.PresentationResetGeneration;
+        win.Show();
+        Pump(80);
+        Check(surface.PresentationResetGeneration > genWhileHidden,
+            "11.13 deferred display-affinity nudge runs and resets presentation after Show()",
+            $"hidden={genWhileHidden} shown={surface.PresentationResetGeneration}");
+        Check(win.SetExcludeFromCapture(false), "11.14 SetExcludeFromCapture(false) restores default affinity");
+        win.Close();
+        Pump(50);
+    }
+
+    static void CheckExtendClientAreaSnapLayouts()
+    {
+        bool isWin11 = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
+        int expectedNormalTopInset = Win32WindowChromeLogic.ComputeNormalTopBorderInset(isWin11);
+
+        using var win = NewWindow(new WindowOptions
+        {
+            Title = "AwAUI ExtendClientArea Snap Layouts smoke",
+            Size = new Size(720, 440),
+            MinWidth = 330,
+            MinHeight = 250,
+            Resizable = true,
+            StartupLocation = WindowStartupLocation.CenterScreen,
+            Decorations = WindowDecorations.ExtendClientArea,
+        });
+        win.NonClientHitTest = pt =>
+        {
+            var size = win.ClientSize;
+            if (pt.X >= size.Width - 92f && pt.X < size.Width - 46f && pt.Y >= 0f && pt.Y < 42f)
+                return WindowHitTestKind.MaximizeButton;
+            if (pt.Y >= 0f && pt.Y < 42f)
+                return WindowHitTestKind.Caption;
+            return WindowHitTestKind.Default;
+        };
+
+        win.Show();
+        Pump(80);
+
+        // 1. 普通态：Windows 11 必须保留 1px 顶部非客户区留白（clientTop - windowTop == 1），Windows 10 为 0；
+        //    WM_NCCALCSIZE(wParam=0) 与实际客户区一致，且自定义最大化按钮在中心与上缘均返回 HTMAXBUTTON。
+        RECT winRect;
+        NativeSmoke.GetWindowRect(win.Handle, &winRect);
+        var clientOrigin = new POINT { X = 0, Y = 0 };
+        User32.ClientToScreen(win.Handle, &clientOrigin);
+        int actualNormalTopInset = clientOrigin.Y - winRect.Top;
+        Check(actualNormalTopInset == expectedNormalTopInset,
+            "12.1 normal ExtendClientArea top non-client inset matches OS expectation",
+            $"isWin11={isWin11} expected={expectedNormalTopInset} actual={actualNormalTopInset}");
+
+        RECT probeRect = winRect;
+        User32.SendMessageW(win.Handle, WM_NCCALCSIZE, IntPtr.Zero, (IntPtr)(&probeRect));
+        Check(probeRect.Top - winRect.Top == expectedNormalTopInset,
+            "12.2 WM_NCCALCSIZE(wParam=0) matches normal top inset",
+            $"expected={expectedNormalTopInset} actual={probeRect.Top - winRect.Top}");
+
+        double scale = win.RenderScale;
+        int maxBtnScreenX = clientOrigin.X + (int)Math.Round((win.ClientSize.Width - 69.0) * scale);
+        int maxBtnCenterY = clientOrigin.Y + (int)Math.Round(21.0 * scale);
+        int maxBtnTopEdgeY = clientOrigin.Y + 1;
+        IntPtr htNormalCenter = User32.SendMessageW(win.Handle, WM_NCHITTEST, IntPtr.Zero,
+            Win32WindowChromeLogic.PackScreenPointLParam(maxBtnScreenX, maxBtnCenterY));
+        IntPtr htNormalTopEdge = User32.SendMessageW(win.Handle, WM_NCHITTEST, IntPtr.Zero,
+            Win32WindowChromeLogic.PackScreenPointLParam(maxBtnScreenX, maxBtnTopEdgeY));
+        Check((int)(long)htNormalCenter == HTMAXBUTTON,
+            "12.3 normal WM_NCHITTEST over maximize button center returns HTMAXBUTTON",
+            $"ht={(long)htNormalCenter}");
+        Check((int)(long)htNormalTopEdge == HTMAXBUTTON,
+            "12.4 normal WM_NCHITTEST over maximize button top edge returns HTMAXBUTTON",
+            $"ht={(long)htNormalTopEdge}");
+
+        if (expectedNormalTopInset > 0)
+        {
+            IntPtr htOuterTop = User32.SendMessageW(win.Handle, WM_NCHITTEST, IntPtr.Zero,
+                Win32WindowChromeLogic.PackScreenPointLParam(maxBtnScreenX, winRect.Top));
+            Check((int)(long)htOuterTop == HTTOP,
+                "12.5 normal WM_NCHITTEST on 1px outer top frame returns HTTOP",
+                $"ht={(long)htOuterTop}");
+        }
+
+        // 2. 最大化态：clientOrigin.Y > winRect.Top 且最大化按钮仍返回 HTMAXBUTTON
+        win.SetWindowState(WindowState.Maximized);
+        Pump(80);
+        NativeSmoke.GetWindowRect(win.Handle, &winRect);
+        clientOrigin = new POINT { X = 0, Y = 0 };
+        User32.ClientToScreen(win.Handle, &clientOrigin);
+        Check(clientOrigin.Y > winRect.Top,
+            "12.6 maximized ExtendClientArea preserves positive top frame offset above work area",
+            $"winTop={winRect.Top} clientTop={clientOrigin.Y}");
+        int maxStateBtnX = clientOrigin.X + (int)Math.Round((win.ClientSize.Width - 69.0) * win.RenderScale);
+        int maxStateBtnY = clientOrigin.Y + (int)Math.Round(21.0 * win.RenderScale);
+        IntPtr htMaximized = User32.SendMessageW(win.Handle, WM_NCHITTEST, IntPtr.Zero,
+            Win32WindowChromeLogic.PackScreenPointLParam(maxStateBtnX, maxStateBtnY));
+        Check((int)(long)htMaximized == HTMAXBUTTON,
+            "12.7 maximized WM_NCHITTEST over maximize button returns HTMAXBUTTON",
+            $"ht={(long)htMaximized}");
+
+        // 3. 从最大化还原回普通态：顶部留白与 HTMAXBUTTON 命中必须保持一致
+        win.SetWindowState(WindowState.Normal);
+        Pump(80);
+        NativeSmoke.GetWindowRect(win.Handle, &winRect);
+        clientOrigin = new POINT { X = 0, Y = 0 };
+        User32.ClientToScreen(win.Handle, &clientOrigin);
+        int restoredTopInset = clientOrigin.Y - winRect.Top;
+        Check(restoredTopInset == expectedNormalTopInset,
+            "12.8 restored ExtendClientArea keeps expected normal top inset",
+            $"expected={expectedNormalTopInset} actual={restoredTopInset}");
+        int restoredBtnX = clientOrigin.X + (int)Math.Round((win.ClientSize.Width - 69.0) * win.RenderScale);
+        int restoredBtnY = clientOrigin.Y + (int)Math.Round(21.0 * win.RenderScale);
+        IntPtr htRestored = User32.SendMessageW(win.Handle, WM_NCHITTEST, IntPtr.Zero,
+            Win32WindowChromeLogic.PackScreenPointLParam(restoredBtnX, restoredBtnY));
+        Check((int)(long)htRestored == HTMAXBUTTON,
+            "12.9 restored WM_NCHITTEST over maximize button returns HTMAXBUTTON",
+            $"ht={(long)htRestored}");
+
+        win.Close();
+        Pump(50);
     }
 
     static void CheckShare()
@@ -168,6 +362,35 @@ internal static unsafe class Program
         Check(!share.ShareAsync(new ShareRequest { Files = new StorageFile[] { new Win32StorageFile(@"C:\x.txt") } }).Result,
             "9.11 file-only requests are rejected without touching WinRT");
         win.Close();
+        Pump(50);
+    }
+
+    static void CheckNotifications()
+    {
+        DesktopServices.AppId = "AwAUI.Win32.Smoke";
+        DesktopServices.AppDisplayName = "AwAUI Win32 Smoke";
+
+        var service = s_platform.Notifications;
+        Check(service is Win32NotificationService, "10.1 Platform.Notifications returns Win32NotificationService", service?.GetType().FullName);
+        if (service is not Win32NotificationService winNotif) return;
+
+        var (aumid, isPackaged) = winNotif.ResolveIdentity();
+        Check(!string.IsNullOrWhiteSpace(aumid), "10.2 ResolveIdentity produces a non-empty AUMID", $"aumid={aumid} packaged={isPackaged}");
+        if (!isPackaged)
+        {
+            Check(winNotif.IsActivatorRegistered, "10.3 COM CustomActivator registered via CoRegisterClassObject");
+        }
+
+        var req = new NotificationRequest { Id = "smoke-notif-1", Title = "AwAUI Smoke", Body = "Toast verification", Silent = true };
+        req.Actions.Add(new NotificationAction("ok", "OK"));
+        string? shownId = winNotif.ShowAsync(req).GetAwaiter().GetResult();
+        Check(shownId == "smoke-notif-1", "10.4 ShowAsync returns requested notification id", $"id={shownId}");
+        Pump(50);
+
+        bool removed = winNotif.TryRemoveWinRtToast("smoke-notif-1");
+        Check(removed, "10.5 TryRemoveWinRtToast (IToastNotificationHistory slot 8) succeeds");
+        winNotif.CloseAsync("smoke-notif-1").GetAwaiter().GetResult();
+        winNotif.ClearAllAsync().GetAwaiter().GetResult();
         Pump(50);
     }
 

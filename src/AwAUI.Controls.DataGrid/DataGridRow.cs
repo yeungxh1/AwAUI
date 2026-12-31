@@ -22,9 +22,24 @@ public sealed partial class DataGridRow : Component
     /// <summary>Whether the row is selected.</summary>
     public bool IsSelected { get; set; }
 
+    /// <summary>Whether this row is the grid's current row.</summary>
+    public bool IsCurrentRow { get; set; }
+
+    /// <summary>The current column index when this row is current, or -1.</summary>
+    public int CurrentColumn { get; set; } = -1;
+
+    /// <summary>The column index currently being edited in this row, or -1.</summary>
+    public int EditColumn { get; set; } = -1;
+
+    /// <summary>Whether the active editor in this row is marked invalid.</summary>
+    public bool IsEditInvalid { get; set; }
+
+    /// <summary>Monotonic revision for in-place editor draft updates on this row (0 when not editing).</summary>
+    public long EditRevision { get; set; }
+
     /// <summary>
-    /// Changes on every grid build so the coordinator rebuilds realized rows even when the row object is unchanged
-    /// (editing and selection state is not part of the row's data).
+    /// Changes on grid-wide invalidations (data, columns, layout) so realized rows rebuild when grid-level inputs change.
+    /// Per-row selection, current cell, and edit state are carried by dedicated row props.
     /// </summary>
     public long Revision { get; set; }
 
@@ -55,10 +70,21 @@ public sealed partial class DataGridCell : Component
     public double Width { get; set; }
 
     /// <summary>Whether the row is selected.</summary>
-    public bool IsSelected { get; set; }
+    [PropIgnore]
+    public bool IsSelected
+    {
+        // The row updates the wrapper without rebuilding this content component.
+        get => Grid is null ? field : Grid.IsRowSelected(RowIndex);
+        set;
+    }
 
     /// <summary>Whether this cell is the grid's current cell.</summary>
-    public bool IsCurrent { get; set; }
+    [PropIgnore]
+    public bool IsCurrent
+    {
+        get => Grid is null ? field : Grid.CurrentRowIndex == RowIndex && Grid.CurrentColumnIndex == ColumnIndex;
+        set;
+    }
 
     /// <summary>Whether this cell is in edit mode.</summary>
     public bool IsEditing { get; set; }
@@ -66,8 +92,11 @@ public sealed partial class DataGridCell : Component
     /// <summary>Whether the last edit attempt failed and marked this cell invalid.</summary>
     public bool IsInvalid { get; set; }
 
-    /// <summary>Changes on every grid build so the coordinator rebuilds realized cells.</summary>
+    /// <summary>Monotonic revision for in-place editor draft updates on this cell (0 when not editing).</summary>
+    public long EditRevision { get; set; }
+
+    /// <summary>Changes on grid-wide invalidations so realized cells rebuild when grid-level inputs change.</summary>
     public long Revision { get; set; }
 
-    protected override Node Build() => Grid.BuildCellNode(this);
+    protected override Node Build() => Grid.BuildCellContent(this);
 }

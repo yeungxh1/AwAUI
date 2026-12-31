@@ -24,6 +24,7 @@ public enum PseudoStates
     Disabled = 1 << 5,
     Checked = 1 << 6,
     PlaceholderShown = 1 << 7,
+    DragOver = 1 << 8,
 }
 
 /// <summary>元素的脏标记：帧管线的样式、布局、绘制、语义（无障碍）阶段只处理带标记的元素。</summary>
@@ -144,9 +145,9 @@ public class Element
 
     // 低频状态按需分配：绝大多数元素（文本、普通容器行）无 id、内联样式、属性、事件处理器、滚动控制器、手势或无障碍覆盖，
     // 移入附加对象后每个 Element 从 272 B 缩减至 ~136 B。
-    // 仅有 id 或内联样式时直接保存字符串；设置其他属性时再展开完整状态。
+    // 仅有 id、内联样式或响应式直绑时，直接保存字符串或观察者链表。混用时再展开完整状态。
     const byte ElemFlagInlineStyle = 32;
-    union ElementData(string, ElementRare);
+    union ElementData(string, ElementRare, ElementBindingObserver);
     ElementData _data;
     ElementRare? _rare => _data.Value as ElementRare;
     ElementRare Rare => _rare ?? ExpandData();
@@ -159,6 +160,8 @@ public class Element
             if ((_elemFlags & ElemFlagInlineStyle) != 0) rare.InlineStyle = value;
             else rare.Id = value;
         }
+        else if (_data.Value is ElementBindingObserver head)
+            rare.Bindings = head;
         _data = rare;
         _elemFlags &= unchecked((byte)~ElemFlagInlineStyle);
         return rare;
@@ -323,6 +326,10 @@ public class Element
     /// 属性值（CSS 属性选择器使用）：自定义属性优先，然后是内建字段的反射（<c>id</c>、<c>class</c>、<c>role</c>、
     /// <c>aria-label</c>、<c>tabindex</c>，以及各元素类型自己的属性如 <c>src</c>、<c>disabled</c>）。不存在时返回 null。
     /// </summary>
+    /// <summary>零分配 O(1) 检查元素自身是否设置了指定自定义属性（不走反射属性表）。</summary>
+    internal bool HasCustomAttribute(string name) =>
+        _rare is { } r && (r.AttributeOverrides?[name] is not null || r.Attributes?[name] is not null);
+
     public string? GetAttribute(string name)
     {
         if (_rare is { } r)
@@ -362,7 +369,7 @@ public class Element
             else return ulong.MaxValue;
             if (_classes.Length != 0) m |= s_classBit;
             var data = _data.Value;
-            if (data is null) return m;
+            if (data is null or ElementBindingObserver) return m;
             if (data is string) return m | ((_elemFlags & ElemFlagInlineStyle) != 0 ? s_styleBit : s_idBit);
             var r = (ElementRare)data;
             if (r.Id is not null) m |= s_idBit;
@@ -769,6 +776,20 @@ public class Element
     /// <summary>该元素能否被禁用（决定 <c>:enabled</c> 是否可能匹配）。</summary>
     public virtual bool CanBeDisabled => false;
 
+    /// <summary>是否允许从本元素发起声明式拖动（HTML <c>draggable="true"</c>，默认 false）。</summary>
+    public bool Draggable => DraggableState == true;
+
+    internal bool? DraggableState => ParseDraggable(GetAttribute("draggable"));
+
+    internal static bool? ParseDraggable(string? value)
+    {
+        if (value is null) return null;
+        var trimmed = value.AsSpan().Trim();
+        if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+        if (trimmed.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
+        return null;
+    }
+
     /// <summary>
     /// 从本元素开始一次拖动（design/04「拖放」）。应在指针按下 / 移动的处理器中调用（例如
     /// <c>e.CurrentTarget.StartDragAsync(data, DragDropEffects.Copy)</c>），指针必须仍按着。
@@ -795,6 +816,14 @@ public class Element
     }
 
     static readonly Task<DragDropEffects> CompletedNone = Task.FromResult(DragDropEffects.None);
+
+    /// <summary>只在当前窗口派发拖放，不向系统导出数据。适合列表重排等局部操作。</summary>
+    public Task<DragDropEffects> StartLocalDragAsync(DataTransfer data, DragDropEffects allowedEffects = DragDropEffects.Move,
+        DragVisual? visual = null, Action<Point>? onUnhandledDrop = null)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        return _root is null ? CompletedNone : _root.Input.StartInProcessDrag(this, data, allowedEffects, visual, onUnhandledDrop);
+    }
 
     // ------------------------------------------------------------ 无障碍与焦点
 
@@ -934,8 +963,6 @@ public class Element
 
     /// <summary>边框盒在客户区中的矩形（逻辑像素，已对齐到设备像素）。布局之前为空矩形。</summary>
     public Rect BoundingRect { get; internal set; }
-
-    public Rect GetBoundingRect() => BoundingRect;
 
     /// <summary>
     /// 边框盒在窗口客户区中的矩形（逻辑像素，DOM 的 <c>getBoundingClientRect()</c>）：已计入所有祖先滚动容器的偏移，
@@ -1177,6 +1204,8 @@ public class Element
         to._appliedY = from._appliedY;
         to._viewportW = from._viewportW;
         to._viewportH = from._viewportH;
+        to._gutterW = from._gutterW;
+        to._gutterH = from._gutterH;
         to._contentW = from._contentW;
         to._contentH = from._contentH;
         to._hasMetrics = from._hasMetrics;
@@ -1531,7 +1560,7 @@ public class Element
 
     // 宽容器只登记少量脏分支。无索引或索引溢出时仍按原来的脏标记遍历全部子节点。
     internal List<Element>? DirtyBranches =>
-        _descendantDirty != ElementDirtyFlags.None && (_dirty & ElementDirtyFlags.Children) == 0
+        _children.Count >= 64 && _descendantDirty != ElementDirtyFlags.None && (_dirty & ElementDirtyFlags.Children) == 0
         && _rare?.DirtyBranches is { Count: > 0 } branches ? branches : null;
 
     void NoteDirtyChild(Element child)
@@ -1865,18 +1894,32 @@ public class Element
     /// <summary>元素挂接到根或从根摘离时由 <see cref="SetRootRecursive"/> 调用。</summary>
     internal virtual void OnRootChanged(UIRoot? oldRoot, UIRoot? newRoot) { }
 
+    ElementBindingObserver? Bindings
+    {
+        get => _data.Value as ElementBindingObserver ?? _rare?.Bindings;
+        set
+        {
+            if (_data.Value is null or ElementBindingObserver)
+            {
+                if (value is null) _data = default;
+                else _data = value;
+            }
+            else Rare.Bindings = value;
+        }
+    }
+
     /// <summary>配置或移除细粒度响应式直绑（类名、内联样式或文本内容）。</summary>
     internal void SetBinding(ElementBindingTarget target, Func<string?>? getter)
     {
+        var head = Bindings;
         if (getter is null)
         {
-            if (_rare?.Bindings is null) return;
             ElementBindingObserver? prev = null;
-            for (var cur = _rare.Bindings; cur is not null; cur = cur._next)
+            for (var cur = head; cur is not null; cur = cur._next)
             {
                 if (cur.Target == target)
                 {
-                    if (prev is null) _rare.Bindings = cur._next;
+                    if (prev is null) Bindings = cur._next;
                     else prev._next = cur._next;
                     cur._next = null;
                     cur.Dispose();
@@ -1887,8 +1930,7 @@ public class Element
             return;
         }
 
-        var r = Rare;
-        for (var cur = r.Bindings; cur is not null; cur = cur._next)
+        for (var cur = head; cur is not null; cur = cur._next)
         {
             if (cur.Target == target)
             {
@@ -1897,8 +1939,8 @@ public class Element
             }
         }
 
-        var obs = new ElementBindingObserver(this, target, getter) { _next = r.Bindings };
-        r.Bindings = obs;
+        var obs = new ElementBindingObserver(this, target, getter) { _next = head };
+        Bindings = obs;
         obs.EvaluateAndApply();
     }
 
@@ -1907,7 +1949,7 @@ public class Element
     {
         get
         {
-            for (var cur = _rare?.Bindings; cur is not null; cur = cur._next)
+            for (var cur = Bindings; cur is not null; cur = cur._next)
                 if (cur.Target == ElementBindingTarget.TextContent) return true;
             return false;
         }
@@ -1921,8 +1963,8 @@ public class Element
             SetBinding(ElementBindingTarget.TextContent, null);
             return;
         }
-        var r = Rare;
-        for (var cur = r.Bindings; cur is not null; cur = cur._next)
+        var head = Bindings;
+        for (var cur = head; cur is not null; cur = cur._next)
         {
             if (cur.Target == ElementBindingTarget.TextContent)
             {
@@ -1930,14 +1972,14 @@ public class Element
                 return;
             }
         }
-        var obs = new ElementBindingObserver(this, writer) { _next = r.Bindings };
-        r.Bindings = obs;
+        var obs = new ElementBindingObserver(this, writer) { _next = head };
+        Bindings = obs;
         obs.EvaluateAndApply();
     }
 
     void NotifyBindingsRootChanged(UIRoot? newRoot)
     {
-        for (var cur = _rare?.Bindings; cur is not null; cur = cur._next)
+        for (var cur = Bindings; cur is not null; cur = cur._next)
         {
             if (newRoot is not null) cur.OnAttached(newRoot);
             else cur.OnDetached();
@@ -1966,6 +2008,7 @@ public class Element
                 }
                 if (tr.Bindings is not null || tr.VisualBinding is not null) top.NotifyBindingsRootChanged(root);
             }
+            else if (top._data.Value is ElementBindingObserver) top.NotifyBindingsRootChanged(root);
             top.OnRootChanged(topOld, root);
             return;
         }
@@ -1990,6 +2033,7 @@ public class Element
                     }
                     if (er.Bindings is not null || er.VisualBinding is not null) e.NotifyBindingsRootChanged(root);
                 }
+                else if (e._data.Value is ElementBindingObserver) e.NotifyBindingsRootChanged(root);
                 e.OnRootChanged(oldRoot, root);
                 var ch = e._children;
                 for (int i = 0; i < ch.Count; i++)
@@ -2166,15 +2210,7 @@ public sealed class TextElement : Element
         _hasFormattedChars = false;
         _formattedLength = 0;
         _content = content;
-        if (Render is { HasLiveTextSlot: true } && Children.Count == 0 && Root is { } liveRoot)
-        {
-            MarkDirty(ElementDirtyFlags.LiveText);
-            liveRoot.ScheduleLiveText(this);
-            liveRoot.NotifyTextChanged(this);
-            return;
-        }
-        MarkDirty(ElementDirtyFlags.Layout | ElementDirtyFlags.Paint);
-        Root?.NotifyTextChanged(this);
+        NotifyContentChanged();
     }
 
     /// <summary>零字符串分配地写入格式化后的文本字符跨度（design/39 D87）。</summary>
@@ -2190,15 +2226,34 @@ public sealed class TextElement : Element
         _formattedLength = chars.Length;
         _hasFormattedChars = true;
         _content = null;
-        if (Render is { HasLiveTextSlot: true } && Children.Count == 0 && Root is { } liveRoot)
+        NotifyContentChanged();
+    }
+
+    void NotifyContentChanged()
+    {
+        var box = Render;
+        var root = Root;
+        bool live = box is { HasLiveTextSlot: true } && ChildCount == 0 && root is not null;
+        var flags = live ? ElementDirtyFlags.LiveText : ElementDirtyFlags.Layout | ElementDirtyFlags.Paint;
+        // 帧内批量绑定无需逐项请求下一帧。保留脏位冒泡、宽父节点的脏子项索引和文本通知。
+        if (root is { IsInFrame: true, TrackInvalidation: false })
         {
-            MarkDirty(ElementDirtyFlags.LiveText);
-            liveRoot.ScheduleLiveText(this);
-            liveRoot.NotifyTextChanged(this);
-            return;
+            MarkDirtyQuiet(flags);
+            if (live) root.EnqueueLiveText(this, box!);
+            root.NotifyTextChanged(this);
         }
-        MarkDirty(ElementDirtyFlags.Layout | ElementDirtyFlags.Paint);
-        Root?.NotifyTextChanged(this);
+        else if (live)
+        {
+            // 帧外 MarkDirty 可能同步运行宿主代码，入队前仍需复核挂载和渲染盒。
+            MarkDirty(flags);
+            root!.ScheduleLiveText(this);
+            root.NotifyTextChanged(this);
+        }
+        else
+        {
+            MarkDirty(flags);
+            Root?.NotifyTextChanged(this);
+        }
     }
 }
 
@@ -2223,6 +2278,7 @@ public sealed class ButtonElement : Element
         if (IsDisabled == disabled) return;
         SetState(PseudoStates.Disabled, disabled);
         PropertyChanged("disabled", ElementDirtyFlags.Semantics);
+        if (disabled) Root?.FocusManager.OnElementBecameUnfocusable(this);
     }
 }
 

@@ -56,7 +56,7 @@ public readonly struct HostFrameStatistics
 /// </list>
 /// 渲染后端与文本引擎由应用传入（UI 不引用 AwAUI.Render，design/01 规则 1）。所有方法只能在 UI 线程上调用。
 /// </summary>
-public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycleEvents, IWindowMemoryPressureEvents, IWindowDragDropEvents, IWindowUserResizeEvents, IWindowGestureEvents, IDisposable
+public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycleEvents, IWindowMemoryPressureEvents, IWindowDragDropEvents, IWindowClipboardEvents, IWindowUserResizeEvents, IWindowGestureEvents, IDisposable
 {
     readonly WindowImpl _window;
     readonly RenderTarget _target;
@@ -595,10 +595,7 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
         if (size.IsEmpty) return null;
         using var target = _backend.CreateOffscreenTarget(size, s);
         target.Render(list, new RenderOptions(clear ?? Color.Transparent, visualSlots: Pipeline.VisualSlots));
-        var fullRect = new PixelRect(0, 0, size.Width, size.Height);
-        var rgba = new byte[checked(size.Width * size.Height * 4)];
-        target.ReadPixels(fullRect, rgba, PixelFormat.Rgba8888);
-        return Bitmap.FromRgbaUnpremultiplied(rgba, size);
+        return ReadSnapshot(target, size);
     }
 
     Bitmap? CaptureRegion(Rect? crop, float? scale)
@@ -629,10 +626,26 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
         if (size.IsEmpty) return null;
         using var target = _backend.CreateOffscreenTarget(size, s);
         target.Render(renderList, new RenderOptions(ClearColor, visualSlots: Pipeline.VisualSlots));
-        var fullRect = new PixelRect(0, 0, size.Width, size.Height);
-        var rgba = new byte[checked(size.Width * size.Height * 4)];
-        target.ReadPixels(fullRect, rgba, PixelFormat.Rgba8888);
-        return Bitmap.FromRgbaUnpremultiplied(rgba, size);
+        return ReadSnapshot(target, size);
+    }
+
+    static unsafe Bitmap ReadSnapshot(RenderTarget target, PixelSize size)
+    {
+        // 软件与 GPU 回读的像素均已预乘。直接写入新建位图的连续行，避免整图复制和再次预乘。
+        int bytes = checked(size.Width * size.Height * 4);
+        var bitmap = new Bitmap(size, PixelFormat.Rgba8888);
+        try
+        {
+            var pixels = new Span<byte>((void*)bitmap.Address, bytes);
+            target.ReadPixels(new PixelRect(0, 0, size.Width, size.Height), pixels, bitmap.Format);
+            bitmap.Invalidate();
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
     }
 
     // ------------------------------------------------------------ DevTools
@@ -1572,6 +1585,9 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
 
     // ------------------------------------------------------------ IWindowEvents
 
+    // 未挂载时也会录制窗口底色。挂载后是否留白由应用决定，实际提交仍由 PreparePresent / OnPresented 确认。
+    bool IWindowEvents.CanPresentInitialFrameEarly => Root.RootNode is not null;
+
     void IWindowEvents.OnFrame(TimeSpan timestamp) => RunFrameCore(timestamp);
 
     void IWindowEvents.OnResized(Size clientSize, double scale)
@@ -1640,6 +1656,9 @@ public sealed class UIHost : IWindowEvents, IWindowStateEvents, IWindowLifecycle
         if (_devTools is { } dt && dt.HandleKey(e)) return true;
         return Root.Input.DispatchKeyHandled(e);
     }
+
+    bool IWindowClipboardEvents.OnPaste(string? text, IReadOnlyList<StorageFile> files) =>
+        IsModalBlocked || _disposed || Root.Input.HandlePaste(text, files);
 
     void IWindowEvents.OnTextInput(string text)
     {
@@ -1950,15 +1969,5 @@ public static class AwApp
         window.Show();
         host.Mount(root, configure);
         return host;
-    }
-
-    /// <summary>创建宿主并运行平台消息循环，直到窗口关闭。</summary>
-    [Obsolete("Use AwAppBuilder.Create().Run<TRoot>(args), or another platform's app builder. For a host without a message loop use CreateHost.")]
-    public static void Run(PlatformBackend platform, WindowOptions options, RenderBackend backend, TextEngine textEngine,
-        Node root, params StyleSheet[] styleSheets)
-    {
-        var host = CreateHost(platform, options, backend, textEngine, root, styleSheets);
-        host.Closed += _ => platform.Exit();
-        platform.Run();
     }
 }
